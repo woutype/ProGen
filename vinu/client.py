@@ -1259,8 +1259,10 @@ _NODE_STAGE_LABELS: dict[str, str] = {
     "13": "Применение PuLID...",
     "14": "Загрузка IP-Adapter...",
     "15": "Загрузка CLIP Vision...",
-    "16": "Применение IP-Adapter...",
+    "16": "Применение IP-Adapter (персонаж 1)...",
     "18": "Применение IP-Adapter (персонаж 2)...",
+    "19": "Применение IP-Adapter (персонаж 3)...",
+    "61": "Применение IP-Adapter (персонаж 4)...",
     "17": "Настройка PAG...",
     "55": "Загрузка InstantID...",
     "56": "Анализ геометрии лица (InstantID)...",
@@ -1305,7 +1307,8 @@ class _WorkflowProgressTracker:
         prep_nodes = [
             nid
             for nid in ("1", "2", "3", "4", "8", "9", "20", "21", "22", "23", "30", "31", "32",
-                        "14", "15", "16", "18", "70", "71", "72", "73", "74", "75", "76", "77",
+                        "14", "15", "16", "18", "19", "61",
+                        "70", "71", "72", "73", "74", "75", "76", "77", "78", "79",
                         "10", "11", "12", "13", "55", "56", "57", "58", "17", "45", "46", "60")
             if nid in workflow
         ]
@@ -2554,19 +2557,21 @@ class ComfyClient:
                 }
                 image_ref = [batch_id, 0]
 
-            use_regional_two_people = (
+            use_regional_multi_people = (
                 multi_person_refs
                 and len(load_ids) >= 2
                 and allow_ipadapter
                 and ipadapter_supports_mask
             )
 
-            if use_regional_two_people:
-                # Two distinct people (e.g. Morgenshtern + Slava Marlow): inject each person into
-                # their own feathered spatial half via masked IP-Adapter so faces never blend together.
-                half_w = max(64, int(round(width * 0.56)))
-                right_x = max(0, width - half_w)
-                feather_px = max(32, int(round(width * 0.08)))
+            if use_regional_multi_people:
+                # N distinct people/characters (2..4): divide canvas into N overlapping feathered
+                # horizontal zones and inject each subject via masked IP-Adapter so faces never blend.
+                n_subj = min(len(load_ids), 4)
+                overlap_frac = 0.06 if n_subj == 2 else (0.04 if n_subj == 3 else 0.03)
+                band_w = max(64, int(round(width * ((1.0 / n_subj) + overlap_frac * 2))))
+                band_w = min(width, band_w)
+                feather_px = max(24, int(round(width * (0.08 if n_subj == 2 else 0.055))))
 
                 workflow["70"] = {
                     "class_type": "SolidMask",
@@ -2574,47 +2579,7 @@ class ComfyClient:
                 }
                 workflow["71"] = {
                     "class_type": "SolidMask",
-                    "inputs": {"value": 1.0, "width": half_w, "height": height},
-                }
-                workflow["72"] = {
-                    "class_type": "MaskComposite",
-                    "inputs": {
-                        "destination": ["70", 0],
-                        "source": ["71", 0],
-                        "x": 0,
-                        "y": 0,
-                        "operation": "add",
-                    },
-                }
-                workflow["73"] = {
-                    "class_type": "MaskComposite",
-                    "inputs": {
-                        "destination": ["70", 0],
-                        "source": ["71", 0],
-                        "x": right_x,
-                        "y": 0,
-                        "operation": "add",
-                    },
-                }
-                workflow["74"] = {
-                    "class_type": "FeatherMask",
-                    "inputs": {
-                        "mask": ["72", 0],
-                        "left": 0,
-                        "top": 0,
-                        "right": feather_px,
-                        "bottom": 0,
-                    },
-                }
-                workflow["75"] = {
-                    "class_type": "FeatherMask",
-                    "inputs": {
-                        "mask": ["73", 0],
-                        "left": feather_px,
-                        "top": 0,
-                        "right": 0,
-                        "bottom": 0,
-                    },
+                    "inputs": {"value": 1.0, "width": band_w, "height": height},
                 }
                 workflow["14"] = {
                     "class_type": "IPAdapterModelLoader",
@@ -2624,47 +2589,59 @@ class ComfyClient:
                     "class_type": "CLIPVisionLoader",
                     "inputs": {"clip_name": clip_vision_file},
                 }
-                ipa_left: dict[str, Any] = dict(ipadapter_defaults or {})
-                ipa_left.update(
-                    {
-                        "model": model_ref,
-                        "ipadapter": ["14", 0],
-                        "clip_vision": ["15", 0],
-                        "image": [load_ids[0], 0],
-                        "attn_mask": ["74", 0],
-                        "weight": 0.82,
-                        "weight_type": "linear",
-                        "combine_embeds": "average",
-                        "start_at": 0.0,
-                        "end_at": 0.92,
-                        "embeds_scaling": "K+V",
+
+                ipa_node_ids = ("16", "18", "19", "61")
+                for i in range(n_subj):
+                    comp_id = str(72 + i * 2)
+                    feath_id = str(73 + i * 2)
+                    ipa_id = ipa_node_ids[i]
+                    if n_subj == 1:
+                        x_pos = 0
+                    else:
+                        x_pos = int(round((width - band_w) * (i / (n_subj - 1))))
+                    x_pos = max(0, min(width - band_w, x_pos))
+
+                    workflow[comp_id] = {
+                        "class_type": "MaskComposite",
+                        "inputs": {
+                            "destination": ["70", 0],
+                            "source": ["71", 0],
+                            "x": x_pos,
+                            "y": 0,
+                            "operation": "add",
+                        },
                     }
-                )
-                workflow["16"] = {
-                    "class_type": "IPAdapterAdvanced",
-                    "inputs": ipa_left,
-                }
-                ipa_right: dict[str, Any] = dict(ipadapter_defaults or {})
-                ipa_right.update(
-                    {
-                        "model": ["16", 0],
-                        "ipadapter": ["14", 0],
-                        "clip_vision": ["15", 0],
-                        "image": [load_ids[1], 0],
-                        "attn_mask": ["75", 0],
-                        "weight": 0.82,
-                        "weight_type": "linear",
-                        "combine_embeds": "average",
-                        "start_at": 0.0,
-                        "end_at": 0.92,
-                        "embeds_scaling": "K+V",
+                    workflow[feath_id] = {
+                        "class_type": "FeatherMask",
+                        "inputs": {
+                            "mask": [comp_id, 0],
+                            "left": feather_px if i > 0 else 0,
+                            "top": 0,
+                            "right": feather_px if i < (n_subj - 1) else 0,
+                            "bottom": 0,
+                        },
                     }
-                )
-                workflow["18"] = {
-                    "class_type": "IPAdapterAdvanced",
-                    "inputs": ipa_right,
-                }
-                model_ref = ["18", 0]
+                    ipa_in: dict[str, Any] = dict(ipadapter_defaults or {})
+                    ipa_in.update(
+                        {
+                            "model": model_ref,
+                            "ipadapter": ["14", 0],
+                            "clip_vision": ["15", 0],
+                            "image": [load_ids[i], 0],
+                            "attn_mask": [feath_id, 0],
+                            "weight": 0.82 if n_subj == 2 else 0.78,
+                            "weight_type": "linear",
+                            "combine_embeds": "average",
+                            "start_at": 0.0,
+                            "end_at": 0.92,
+                            "embeds_scaling": "K+V",
+                        }
+                    )
+                    workflow[ipa_id] = {
+                        "class_type": "IPAdapterAdvanced",
+                        "inputs": ipa_in,
+                    }
+                    model_ref = [ipa_id, 0]
             else:
                 # Single person (or multiple angles of the same person): full identity stack
                 single_img_ref = primary_ref if multi_person_refs else image_ref
@@ -3095,18 +3072,21 @@ class ComfyClient:
         multi_person_refs = False
         prompt_for_translation = prompt
 
-        # Smart prompt preprocessing: fix wrong keyboard layout & auto-find real people in the internet
+        # Smart prompt preprocessing: fix wrong keyboard layout & auto-find up to 4 people/characters
+        # Also supports mixed mode: 1 user photo + up to 3 internet people/characters in one scene!
         can_use_identity_nodes = (
             local_tier != 1
             and (status.pulid_available or status.instantid_available or status.ipadapter_available)
         )
-        if smart_web_refs and not valid_refs and not base_image_path:
+        can_auto_search = smart_web_refs and not base_image_path and len(valid_refs) <= 1
+        if can_auto_search:
             check_cancel()
+            max_web_slots = 4 - len(valid_refs)
             try:
                 resolved = resolve_prompt_people(
                     prompt,
                     fetch_refs=can_use_identity_nodes,
-                    max_people=2,
+                    max_people=max_web_slots,
                     cancel_event=cancel_event,
                     on_stage=lambda s: report(s, percent=1),
                 )
@@ -3115,8 +3095,6 @@ class ComfyClient:
                     if person.ref_image_path and Path(person.ref_image_path).is_file():
                         auto_ref_paths.append(person.ref_image_path)
                         auto_people_names.append(person.canonical_en)
-                if len(auto_ref_paths) >= 2:
-                    multi_person_refs = True
                 if auto_people_names and on_resolved_people:
                     on_resolved_people(auto_people_names)
             except GenerationCancelled:
@@ -3127,7 +3105,15 @@ class ComfyClient:
         else:
             prompt_for_translation, _ = fix_keyboard_layout(prompt)
 
-        effective_refs = valid_refs if valid_refs else auto_ref_paths
+        if valid_refs and auto_ref_paths:
+            # Mixed mode: user's attached photo + auto-found people/characters
+            effective_refs = (valid_refs[:1] + auto_ref_paths)[:4]
+            multi_person_refs = len(effective_refs) >= 2
+        elif valid_refs:
+            effective_refs = valid_refs
+        else:
+            effective_refs = auto_ref_paths[:4]
+            multi_person_refs = len(effective_refs) >= 2
         uploaded_refs: list[str] = []
         if effective_refs:
             if valid_refs and local_tier == 1:
@@ -3165,12 +3151,29 @@ class ComfyClient:
             effective_prompt = translate_prompt_to_english(
                 prompt_for_translation, cancel_event=cancel_event
             )
-        if multi_person_refs and len(auto_people_names) >= 2:
-            # Reinforce two-person spatial composition so SDXL draws both subjects clearly
-            effective_prompt = (
-                f"Two distinct people in one scene: on the left {auto_people_names[0]}, "
-                f"on the right {auto_people_names[1]}. {effective_prompt}"
+        if multi_person_refs:
+            subject_labels = (
+                ["the person from the reference photo"] + auto_people_names
+                if valid_refs and auto_people_names
+                else list(auto_people_names)
             )
+            if len(subject_labels) == 2:
+                effective_prompt = (
+                    f"Two distinct subjects standing side by side: on the left {subject_labels[0]}, "
+                    f"on the right {subject_labels[1]}. {effective_prompt}"
+                )
+            elif len(subject_labels) == 3:
+                effective_prompt = (
+                    f"Three distinct subjects standing side by side from left to right: "
+                    f"on the left {subject_labels[0]}, in the center {subject_labels[1]}, "
+                    f"on the right {subject_labels[2]}. {effective_prompt}"
+                )
+            elif len(subject_labels) >= 4:
+                effective_prompt = (
+                    f"Four distinct subjects standing side by side from left to right: "
+                    f"{subject_labels[0]}, {subject_labels[1]}, {subject_labels[2]}, "
+                    f"and {subject_labels[3]}. {effective_prompt}"
+                )
         effective_prompt = _enhance_prompt_for_sdxl(effective_prompt)
 
         check_cancel()

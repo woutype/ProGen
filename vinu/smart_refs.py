@@ -67,20 +67,42 @@ _IMPOSSIBLE_RU_BIGRAMS = frozenset({
 
 # Wikidata P31 (instance of) QIDs representing real people or recognizable characters
 _PERSON_INSTANCE_QIDS = frozenset({
-    "Q5",         # human
-    "Q95074",     # fictional character
-    "Q15632617",  # fictional human
-    "Q15773347",  # film character
-    "Q15773317",  # television character
-    "Q1114461",   # comics character
-    "Q80447738",  # anime character
-    "Q1569167",   # video game character
-    "Q3658341",   # literary character
-    "Q4271324",   # mythical character
-    "Q21070568",  # human who may be fictional
-    "Q21070598",  # human whose existence is disputed
-    "Q13002315",  # superhero
+    "Q5",          # human
+    "Q95074",      # fictional character
+    "Q15632617",   # fictional human
+    "Q15773347",   # film character
+    "Q15773317",   # television character
+    "Q21191270",   # television series character
+    "Q15711870",   # animated character
+    "Q28020127",   # animated film character
+    "Q1114461",    # comics character
+    "Q80447738",   # anime character
+    "Q115537581",  # manga character
+    "Q1569167",    # video game character
+    "Q3297186",    # video game protagonist
+    "Q3658341",    # literary character
+    "Q4271324",    # mythical character
+    "Q21070568",   # human who may be fictional
+    "Q21070598",   # human whose existence is disputed
+    "Q13002315",   # superhero
+    "Q189760",     # fictional robot / android
+    "Q24334299",   # fictional animal
+    "Q30061417",   # mascot
+    "Q178885",     # deity
+    "Q22989102",   # Greek deity
 })
+
+# English description keywords that also confirm a recognizable person/character on Wikidata
+_ENTITY_DESC_RE = re.compile(
+    r"\b("
+    r"character|superhero|supervillain|villain|protagonist|mascot|pokemon|pokémon|"
+    r"rapper|singer|musician|songwriter|actor|actress|politician|president|prime minister|"
+    r"streamer|youtuber|blogger|influencer|footballer|athlete|boxer|fighter|basketball|tennis|"
+    r"billionaire|entrepreneur|businessman|director|comedian|producer|dj|model|artist|painter|"
+    r"writer|author|scientist|astronaut|cosmonaut|emperor|king|queen|prince|princess|ruler"
+    r")\b",
+    re.IGNORECASE,
+)
 
 # Common Russian & English words that are NOT person names
 _STOPWORDS = frozenset({
@@ -342,7 +364,7 @@ def extract_candidate_phrases(prompt: str) -> list[tuple[str, str]]:
                 _add(prio, tok, "en" if is_lat else "ru")
 
     candidates.sort(key=lambda x: (x[0], -len(x[1])))
-    return [(phrase, lang) for _, phrase, lang in candidates[:8]]
+    return [(phrase, lang) for _, phrase, lang in candidates[:14]]
 
 
 def _http_get_bytes(
@@ -526,16 +548,20 @@ def _search_wikidata_person(
             except (KeyError, TypeError):
                 continue
 
-        if not (instance_qids & _PERSON_INSTANCE_QIDS):
+        descs = ent.get("descriptions") or {}
+        desc_en = str((descs.get("en") or {}).get("value") or "").strip()
+
+        is_human = "Q5" in instance_qids
+        is_known_entity = bool(instance_qids & _PERSON_INSTANCE_QIDS) or bool(
+            desc_en and _ENTITY_DESC_RE.search(desc_en)
+        )
+        if not is_known_entity:
             continue
 
         labels = ent.get("labels") or {}
         en_label = str((labels.get("en") or {}).get("value") or "").strip()
         ru_label = str((labels.get("ru") or {}).get("value") or "").strip()
         canonical_en = en_label or ru_label or phrase
-
-        descs = ent.get("descriptions") or {}
-        desc_en = str((descs.get("en") or {}).get("value") or "").strip()
 
         # Extract P18 (Wikimedia Commons image filename)
         p18_filename = ""
@@ -562,6 +588,7 @@ def _search_wikidata_person(
             "canonical_en": canonical_en,
             "ru_label": ru_label,
             "description_en": desc_en,
+            "is_human": is_human,
             "p18_filename": p18_filename,
             "enwiki": enwiki,
             "ruwiki": ruwiki,
@@ -605,16 +632,24 @@ def _wiki_pageimage_url(
 
 
 def _search_bing_portrait_urls(
-    query: str, cancel_event: threading.Event | None = None, limit: int = 6
+    query: str,
+    cancel_event: threading.Event | None = None,
+    limit: int = 6,
+    is_human: bool = True,
 ) -> list[str]:
-    """Search Bing Images using face-close-up filter for clean frontal headshots."""
+    """Search Bing Images for clean frontal headshots (humans) or official character portraits."""
+    if is_human:
+        q_str = f'"{query}" close up face portrait'
+        qft = "+filterui:face-face+filterui:photo-photo"
+    else:
+        q_str = f'"{query}" character portrait close up'
+        qft = "+filterui:imagesize-medium"
     qs = urllib.parse.urlencode(
         {
-            "q": f'"{query}" close up face portrait',
+            "q": q_str,
             "first": 1,
             "count": max(limit * 2, 12),
-            # face-face returns tight frontal headshots instead of concert/full-body shots
-            "qft": "+filterui:face-face+filterui:photo-photo",
+            "qft": qft,
         }
     )
     try:
@@ -688,8 +723,10 @@ def _portrait_face_metrics(rgb_img: Image.Image) -> tuple[float, float, float, f
     return skin_ratio, symmetry, dark_bg_ratio, dark_eye_ratio
 
 
-def _analyze_and_prepare_reference(raw_bytes: bytes) -> tuple[float, Image.Image] | None:
-    """Validate an image as a clean frontal human portrait reference and compute a quality score."""
+def _analyze_and_prepare_reference(
+    raw_bytes: bytes, *, is_human: bool = True
+) -> tuple[float, Image.Image] | None:
+    """Validate an image as a clean frontal portrait/character reference and compute a quality score."""
     if not raw_bytes or len(raw_bytes) < 4000:
         return None
     try:
@@ -733,19 +770,25 @@ def _analyze_and_prepare_reference(raw_bytes: bytes) -> tuple[float, Image.Image
     res_score = min(1.0, min(w, h) / 640.0) * 1.8
     # 2. Portrait/square aspect preference (ideal ~0.75..1.05)
     aspect_score = max(0.0, 1.4 - abs(ratio - 0.85) * 1.3)
-    # 3. Skin-tone presence in upper-center face box (sweet spot 0.14..0.62)
-    if 0.10 <= skin <= 0.68:
-        skin_score = 2.6 - abs(skin - 0.34) * 2.5
+    # 3. Skin-tone presence (only for real humans; fictional/non-human characters like Shrek/Pikachu skip this)
+    if is_human:
+        if 0.10 <= skin <= 0.68:
+            skin_score = 2.6 - abs(skin - 0.34) * 2.5
+        else:
+            skin_score = 0.1
+        # 4. Frontal face symmetry bonus (front-facing headshots have sym >= 0.68; profiles < 0.52)
+        sym_score = max(0.0, (symmetry - 0.50) * 8.0)
+        profile_penalty = max(0.0, (0.55 - symmetry) * 12.0)
+        sunglass_penalty = max(0.0, (dark_eye - 0.25) * 5.0)
     else:
-        skin_score = 0.1
-    # 4. Frontal face symmetry bonus (front-facing headshots have sym >= 0.68; profiles < 0.52)
-    sym_score = max(0.0, (symmetry - 0.50) * 8.0)
-    profile_penalty = max(0.0, (0.55 - symmetry) * 12.0)
+        skin_score = 1.8
+        sym_score = symmetry * 1.6
+        profile_penalty = 0.0
+        sunglass_penalty = 0.0
     # 5. Sharpness bonus
     sharp_score = min(1.2, edge_mean / 22.0)
-    # 6. Penalties for dark live-concert shots and dark sunglasses
+    # 6. Penalty for dark live-concert shots
     concert_penalty = max(0.0, (dark_bg - 0.16) * 6.0)
-    sunglass_penalty = max(0.0, (dark_eye - 0.25) * 5.0)
 
     total_score = (
         res_score + aspect_score + skin_score + sym_score + sharp_score
@@ -802,10 +845,13 @@ def _fetch_best_portrait(
         except Exception:
             pass
 
+    is_human = bool(entity.get("is_human", True))
     candidate_urls: list[tuple[str, str]] = []  # (source, url)
 
-    # Source A: Bing frontal close-up face search (best for clean front-facing headshots without sunglasses/microphones)
-    bing_urls = _search_bing_portrait_urls(canonical_en, cancel_event=cancel_event, limit=5)
+    # Source A: Bing frontal close-up face search (humans) or character portrait search
+    bing_urls = _search_bing_portrait_urls(
+        canonical_en, cancel_event=cancel_event, limit=5, is_human=is_human
+    )
     for u in bing_urls:
         candidate_urls.append(("web_face", u))
 
@@ -841,7 +887,7 @@ def _fetch_best_portrait(
             status, raw = _http_get_bytes(url, timeout=6.5, cancel_event=cancel_event)
             if status != 200 or not raw:
                 continue
-            analyzed = _analyze_and_prepare_reference(raw)
+            analyzed = _analyze_and_prepare_reference(raw, is_human=is_human)
             if not analyzed:
                 continue
             score, rgb_img = analyzed
@@ -886,7 +932,7 @@ def resolve_prompt_people(
     prompt: str,
     *,
     fetch_refs: bool = True,
-    max_people: int = 2,
+    max_people: int = 4,
     cancel_event: threading.Event | None = None,
     on_stage: Callable[[str], None] | None = None,
 ) -> ResolvedPromptResult:
@@ -909,7 +955,7 @@ def resolve_prompt_people(
 
     # Query Wikidata in parallel for all candidate phrases
     matched_entities: list[tuple[str, dict[str, Any]]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         fut_map = {
             ex.submit(_search_wikidata_person, phrase, lang, cancel_event): phrase
             for phrase, lang in candidates
