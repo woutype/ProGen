@@ -384,9 +384,9 @@
               <div class="tier-summary-box">
                 <p class="muted-text" id="local-tier-desc">Оптимальный баланс: Add-Detail LoRA, нейросетевой апскейлер 4x NMKD-Siax, FaceDetailer и PAG.</p>
                 <div class="tier-meta-row">
-                  <span class="tier-meta-chip" id="local-tier-size">~9.30 GB</span>
-                  <span class="tier-meta-chip" id="local-tier-vram">от 8–10 GB VRAM</span>
-                  <span class="tier-meta-chip" id="local-tier-count">8 файлов</span>
+                  <span class="tier-meta-chip" id="local-tier-size">~9.68 GB</span>
+                  <span class="tier-meta-chip" id="local-tier-vram">от 6–8 GB VRAM (или CPU)</span>
+                  <span class="tier-meta-chip" id="local-tier-count">9 файлов</span>
                 </div>
                 <div class="tier-features-row" id="local-tier-features"></div>
               </div>
@@ -444,7 +444,7 @@
               </div>
 
               <div class="local-dl-meta">
-                <span class="muted-text" id="local-dl-status-text">Готово к скачиванию (~11.3 GB)</span>
+                <span class="muted-text" id="local-dl-status-text">Готово к скачиванию</span>
                 <span class="local-dl-stats" id="local-dl-bytes">0 B / 0 B</span>
               </div>
 
@@ -561,6 +561,13 @@
                   <span class="slider"></span>
                 </label>
               </div>
+              <div class="setting-toggle-row">
+                <span>Умный поиск людей и референсов в интернете</span>
+                <label class="switch">
+                  <input type="checkbox" id="toggle-smart-web-refs" checked />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
 
             <div class="glass-card panel-card">
@@ -624,7 +631,7 @@
               <div class="about-hero-info">
                 <div class="about-title-row">
                   <h2 class="about-app-title">ProGen</h2>
-                  <span class="local-tier-badge" id="about-version-badge">v1.0.0</span>
+                  <span class="local-tier-badge" id="about-version-badge">v1.1.0</span>
                 </div>
                 <p class="muted-text">Generation Pro — кроссплатформенная студия генерации и редактирования изображений (FLUX / SDXL / SD 1.5 + PuLID + InstantID).</p>
                 <div class="tier-meta-row">

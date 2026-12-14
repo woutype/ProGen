@@ -19,6 +19,9 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Determine version & tag
         id: ver
         run: |
@@ -26,7 +29,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
             VER="${TAG#v}"
           else
-            VER="1.0.${GITHUB_RUN_NUMBER}"
+            VER="$(python3 -c 'import re; print(re.search(r"APP_VERSION\s*=\s*\"([^\"]+)\"", open("vinu/version.py").read()).group(1))')"
             TAG="v${VER}"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"

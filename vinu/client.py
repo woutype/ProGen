@@ -1,6 +1,7 @@
 """ComfyUI HTTP client, SDXL + PuLID workflow builder, Kaggle launcher, and local demo preview."""
 
 import base64
+import concurrent.futures
 from dataclasses import dataclass, field
 import hashlib
 import http.client
@@ -27,6 +28,8 @@ import uuid
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 from vinu.models import QUALITY_TIERS, clamp_local_tier
+from vinu.smart_refs import fix_keyboard_layout, resolve_prompt_people
+from vinu.version import APP_VERSION
 
 # Native SDXL bucket resolutions (~1 MP, multiples of 64)
 ASPECT_SIZES: dict[str, tuple[int, int]] = {
@@ -417,18 +420,111 @@ for item in large_models:
 used_gb = dir_size_gb(BUDGET_ROOT)
 print(f"\n>>> Итого занято в {BUDGET_ROOT}: {used_gb:.2f} GB" + (f" / {MAX_BUDGET_GB:.1f} GB" if IS_KAGGLE else ""))
 
-# 2.5. Встроенный модуль автоудаления сгенерированных фото и референсов с сервера (POST /progen/cleanup)
+# 2.5. Встроенный мост ProGen: автоудаление временных файлов (POST /progen/cleanup)
+#      + живой HTTP-прогресс (GET /progen/progress) + вывод прогресса в консоль сервера
 cleanup_node_dir = f"{WORKDIR}/custom_nodes/progen_ephemeral_cleanup"
 os.makedirs(cleanup_node_dir, exist_ok=True)
 with open(f"{cleanup_node_dir}/__init__.py", "w", encoding="utf-8") as _cf:
     _cf.write(
         """from pathlib import Path
+import time
 from aiohttp import web
 import folder_paths
 from server import PromptServer
 
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}
+
+_PROGRESS_LOG = "/tmp/progen_live.log"
+_PROGRESS_STATE = {}
+_LAST_LOG_KEY = {}
+
+def _log_live(msg: str) -> None:
+    try:
+        with open(_PROGRESS_LOG, "a", encoding="utf-8") as f:
+            f.write(msg + "\\n")
+            f.flush()
+    except OSError:
+        pass
+
+def _install_progress_hook() -> None:
+    srv = getattr(PromptServer, "instance", None)
+    if srv is None or getattr(srv, "_progen_hooked", False):
+        return
+    orig_send_sync = srv.send_sync
+
+    def _wrapped_send_sync(event, data, sid=None):
+        try:
+            if isinstance(data, dict):
+                pid = str(data.get("prompt_id") or "")
+                if event == "executing" and pid:
+                    node = data.get("node")
+                    st = _PROGRESS_STATE.setdefault(pid, {"node": None, "value": 0, "max": 0, "done": False, "error": "", "ts": 0.0})
+                    st["node"] = str(node) if node is not None else None
+                    st["ts"] = time.time()
+                    if node is None:
+                        st["done"] = True
+                        _log_live(f"[ProGen] Задача {pid[:8]} — генерация завершена (100%)")
+                    else:
+                        st["value"] = 0
+                        st["max"] = 0
+                        _log_live(f"[ProGen] Задача {pid[:8]} — этап ноды #{node}")
+                elif event == "progress" and pid:
+                    val = int(data.get("value") or 0)
+                    mx = max(1, int(data.get("max") or 1))
+                    node = data.get("node")
+                    st = _PROGRESS_STATE.setdefault(pid, {"node": None, "value": 0, "max": 0, "done": False, "error": "", "ts": 0.0})
+                    if node is not None:
+                        st["node"] = str(node)
+                    st["value"] = val
+                    st["max"] = mx
+                    st["ts"] = time.time()
+                    pct = int(round((val / mx) * 100))
+                    key = (pid, st["node"], val)
+                    if _LAST_LOG_KEY.get(pid) != key and (val == 1 or val == mx or val % max(1, mx // 6) == 0):
+                        _LAST_LOG_KEY[pid] = key
+                        _log_live(f"[ProGen] Задача {pid[:8]} | Нода #{st['node'] or '?'}: шаг {val}/{mx} ({pct}%)")
+                elif event == "progress_state" and pid:
+                    nodes = data.get("nodes")
+                    if isinstance(nodes, dict):
+                        for nid, ninfo in nodes.items():
+                            if isinstance(ninfo, dict) and ninfo.get("state") == "running":
+                                val = int(ninfo.get("value") or 0)
+                                mx = max(1, int(ninfo.get("max") or 1))
+                                st = _PROGRESS_STATE.setdefault(pid, {"node": None, "value": 0, "max": 0, "done": False, "error": "", "ts": 0.0})
+                                st["node"] = str(nid)
+                                st["value"] = val
+                                st["max"] = mx
+                                st["ts"] = time.time()
+                                break
+                elif event == "execution_error" and pid:
+                    st = _PROGRESS_STATE.setdefault(pid, {"node": None, "value": 0, "max": 0, "done": True, "error": "", "ts": 0.0})
+                    st["done"] = True
+                    st["error"] = str(data.get("exception_message") or "Execution error")[:220]
+                    st["ts"] = time.time()
+                    _log_live(f"[ProGen] Ошибка задачи {pid[:8]}: {st['error']}")
+                # Keep memory bounded
+                if len(_PROGRESS_STATE) > 32:
+                    oldest = sorted(_PROGRESS_STATE.items(), key=lambda kv: kv[1].get("ts", 0))[:16]
+                    for old_k, _ in oldest:
+                        _PROGRESS_STATE.pop(old_k, None)
+                        _LAST_LOG_KEY.pop(old_k, None)
+        except Exception:
+            pass
+        return orig_send_sync(event, data, sid)
+
+    srv.send_sync = _wrapped_send_sync
+    srv._progen_hooked = True
+
+_install_progress_hook()
+
+@PromptServer.instance.routes.get("/progen/progress")
+async def progen_progress(request):
+    pid = str(request.rel_url.query.get("prompt_id") or "")
+    st = _PROGRESS_STATE.get(pid) if pid else None
+    if not st:
+        return web.json_response({"ok": True, "found": False})
+    return web.json_response({"ok": True, "found": True, **st})
 
 def _safe_unlink(base_dir: str, rel_path: str) -> bool:
     if not rel_path:
@@ -474,6 +570,19 @@ async def progen_cleanup(request):
     return web.json_response({"ok": True, "removed": removed})
 """
     )
+
+# Фоновый вывод живого прогресса генерации прямо в консоль Kaggle/Colab
+open("/tmp/progen_live.log", "w").close()
+def _bg_live_progress_printer():
+    with open("/tmp/progen_live.log", "r", encoding="utf-8", errors="ignore") as f:
+        while True:
+            line = f.readline()
+            if line:
+                print(line.rstrip(), flush=True)
+            else:
+                time.sleep(0.35)
+
+threading.Thread(target=_bg_live_progress_printer, daemon=True).start()
 
 # Фоновая страховка: удаляем забытые временные файлы старше 5 минут (если клиент оборвался)
 def _bg_ephemeral_sweeper():
@@ -631,6 +740,7 @@ class ServerStatus:
     ipadapter_file: str = ""
     clip_vision_file: str = ""
     ipadapter_defaults: dict[str, Any] = field(default_factory=dict)
+    ipadapter_supports_mask: bool = False
     instantid_available: bool = False
     instantid_file: str = ""
     instantid_controlnet_file: str = ""
@@ -832,7 +942,7 @@ def _http_request(
         target = f"{target}?{parsed.query}"
 
     req_headers: dict[str, str] = {
-        "User-Agent": "ProGen/0.5",
+        "User-Agent": f"ProGen/{APP_VERSION}",
         "Connection": "keep-alive",
         "Accept-Encoding": "identity",
     }
@@ -1150,6 +1260,7 @@ _NODE_STAGE_LABELS: dict[str, str] = {
     "14": "Загрузка IP-Adapter...",
     "15": "Загрузка CLIP Vision...",
     "16": "Применение IP-Adapter...",
+    "18": "Применение IP-Adapter (персонаж 2)...",
     "17": "Настройка PAG...",
     "55": "Загрузка InstantID...",
     "56": "Анализ геометрии лица (InstantID)...",
@@ -1194,7 +1305,8 @@ class _WorkflowProgressTracker:
         prep_nodes = [
             nid
             for nid in ("1", "2", "3", "4", "8", "9", "20", "21", "22", "23", "30", "31", "32",
-                        "14", "15", "16", "10", "11", "12", "13", "55", "56", "57", "58", "17", "45", "46")
+                        "14", "15", "16", "18", "70", "71", "72", "73", "74", "75", "76", "77",
+                        "10", "11", "12", "13", "55", "56", "57", "58", "17", "45", "46", "60")
             if nid in workflow
         ]
         if prep_nodes:
@@ -1310,14 +1422,26 @@ class _WorkflowProgressTracker:
         }
 
 
-def _recv_exact(sock: socket.socket, n: int, stop_event: threading.Event) -> bytes | None:
+def _recv_exact(
+    sock: socket.socket,
+    n: int,
+    stop_event: threading.Event,
+    leftover: bytearray | None = None,
+    on_idle: Callable[[], None] | None = None,
+) -> bytes | None:
     buf = bytearray()
+    if leftover:
+        take = min(n, len(leftover))
+        buf.extend(leftover[:take])
+        del leftover[:take]
     while len(buf) < n:
         if stop_event.is_set():
             return None
         try:
             chunk = sock.recv(n - len(buf))
         except socket.timeout:
+            if on_idle is not None:
+                on_idle()
             continue
         except OSError:
             return None
@@ -1368,6 +1492,8 @@ class _ComfyWSListener:
         self._done = threading.Event()
         self._error: str | None = None
         self._sock: socket.socket | None = None
+        self._leftover = bytearray()
+        self._last_event_t: float = 0.0
         self._thread: threading.Thread | None = None
 
     def set_prompt_id(self, prompt_id: str) -> None:
@@ -1381,11 +1507,16 @@ class _ComfyWSListener:
     def error_message(self) -> str | None:
         return self._error
 
+    @property
+    def last_event_time(self) -> float:
+        return self._last_event_t
+
     def start(self) -> bool:
-        sock = self._connect()
+        sock, leftover = self._connect()
         if sock is None:
             return False
         self._sock = sock
+        self._leftover = leftover
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         return True
@@ -1402,12 +1533,12 @@ class _ComfyWSListener:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=0.8)
 
-    def _connect(self) -> socket.socket | None:
+    def _connect(self) -> tuple[socket.socket | None, bytearray]:
         parsed = urllib.parse.urlsplit(self._base_url)
         scheme = (parsed.scheme or "https").lower()
         host = parsed.hostname
         if not host:
-            return None
+            return None, bytearray()
         port = parsed.port or (443 if scheme == "https" else 80)
         base_path = parsed.path.rstrip("/")
         ws_path = f"{base_path}/ws?clientId={urllib.parse.quote(self._client_id)}"
@@ -1415,10 +1546,10 @@ class _ComfyWSListener:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
 
         profiles = _HTTP_POOL.get_profiles(host, port) if scheme == "https" else ["plain"]
-        for prof in profiles[:2]:
+        for prof in profiles:
             sock: socket.socket | None = None
             try:
-                raw_sock = socket.create_connection((host, port), timeout=5.0)
+                raw_sock = socket.create_connection((host, port), timeout=6.0)
                 if scheme == "https":
                     ctx = _build_ssl_context(prof)
                     sock = ctx.wrap_socket(raw_sock, server_hostname=host)
@@ -1431,7 +1562,7 @@ class _ComfyWSListener:
                     f"Connection: Upgrade\r\n"
                     f"Sec-WebSocket-Key: {key}\r\n"
                     f"Sec-WebSocket-Version: 13\r\n"
-                    f"User-Agent: ProGen/0.5\r\n\r\n"
+                    f"User-Agent: ProGen/{APP_VERSION}\r\n\r\n"
                 ).encode("ascii")
                 sock.sendall(req)
 
@@ -1441,11 +1572,17 @@ class _ComfyWSListener:
                     if not chunk:
                         break
                     resp_buf.extend(chunk)
-                head = resp_buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="ignore")
+                if b"\r\n\r\n" not in resp_buf:
+                    sock.close()
+                    continue
+                head_bytes, trailing = resp_buf.split(b"\r\n\r\n", 1)
+                head = head_bytes.decode("latin-1", errors="ignore")
                 first_line = head.splitlines()[0] if head else ""
                 if " 101 " in first_line:
                     sock.settimeout(0.35)
-                    return sock
+                    if scheme == "https":
+                        _HTTP_POOL.remember_profile(host, port, prof)
+                    return sock, bytearray(trailing)
                 sock.close()
             except Exception:
                 if sock is not None:
@@ -1453,70 +1590,101 @@ class _ComfyWSListener:
                         sock.close()
                     except OSError:
                         pass
-        return None
+        return None, bytearray()
 
     def _loop(self) -> None:
-        sock = self._sock
-        if sock is None:
-            return
-        frag_opcode = 0
-        frag_buf = bytearray()
-
-        while not self._stop.is_set():
-            hdr = _recv_exact(sock, 2, self._stop)
-            if not hdr:
-                break
-            b0, b1 = hdr[0], hdr[1]
-            fin = bool(b0 & 0x80)
-            opcode = b0 & 0x0F
-            masked = bool(b1 & 0x80)
-            length = b1 & 0x7F
-
-            if length == 126:
-                ext = _recv_exact(sock, 2, self._stop)
-                if not ext:
+        reconnects = 0
+        while not self._stop.is_set() and not self._done.is_set():
+            sock = self._sock
+            if sock is None:
+                if reconnects >= 3:
                     break
-                length = struct.unpack("!H", ext)[0]
-            elif length == 127:
-                ext = _recv_exact(sock, 8, self._stop)
-                if not ext:
+                reconnects += 1
+                time.sleep(0.5)
+                if self._stop.is_set() or self._done.is_set():
                     break
-                length = struct.unpack("!Q", ext)[0]
+                new_sock, new_leftover = self._connect()
+                if new_sock is None:
+                    continue
+                self._sock = new_sock
+                self._leftover = new_leftover
+                sock = new_sock
 
-            # Guard against malformed huge frames (> 8 MB)
-            if length > 8 * 1024 * 1024:
-                break
+            frag_opcode = 0
+            frag_buf = bytearray()
+            last_ping_t = time.monotonic()
 
-            mask_key = _recv_exact(sock, 4, self._stop) if masked else None
-            if masked and not mask_key:
-                break
+            def _maybe_ping() -> None:
+                nonlocal last_ping_t
+                now = time.monotonic()
+                if now - last_ping_t >= 15.0:
+                    last_ping_t = now
+                    _send_ws_frame(sock, 0x9, b"pg")
 
-            payload = _recv_exact(sock, length, self._stop) if length > 0 else b""
-            if payload is None:
-                break
-            if mask_key:
-                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            while not self._stop.is_set() and not self._done.is_set():
+                hdr = _recv_exact(sock, 2, self._stop, self._leftover, _maybe_ping)
+                if not hdr:
+                    break
+                b0, b1 = hdr[0], hdr[1]
+                fin = bool(b0 & 0x80)
+                opcode = b0 & 0x0F
+                masked = bool(b1 & 0x80)
+                length = b1 & 0x7F
 
-            if opcode == 0x8:  # Close
-                break
-            if opcode == 0x9:  # Ping -> Pong
-                _send_ws_frame(sock, 0xA, payload[:125])
-                continue
-            if opcode == 0xA:  # Pong
-                continue
+                if length == 126:
+                    ext = _recv_exact(sock, 2, self._stop, self._leftover)
+                    if not ext:
+                        break
+                    length = struct.unpack("!H", ext)[0]
+                elif length == 127:
+                    ext = _recv_exact(sock, 8, self._stop, self._leftover)
+                    if not ext:
+                        break
+                    length = struct.unpack("!Q", ext)[0]
 
-            if opcode in (0x1, 0x2):
-                if fin:
-                    self._handle_message(opcode, payload)
-                else:
-                    frag_opcode = opcode
-                    frag_buf = bytearray(payload)
-            elif opcode == 0x0 and frag_opcode:
-                frag_buf.extend(payload)
-                if fin:
-                    self._handle_message(frag_opcode, bytes(frag_buf))
-                    frag_opcode = 0
-                    frag_buf.clear()
+                # Guard against malformed huge frames (> 8 MB)
+                if length > 8 * 1024 * 1024:
+                    break
+
+                mask_key = _recv_exact(sock, 4, self._stop, self._leftover) if masked else None
+                if masked and not mask_key:
+                    break
+
+                payload = _recv_exact(sock, length, self._stop, self._leftover) if length > 0 else b""
+                if payload is None:
+                    break
+                if mask_key:
+                    payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+                if opcode == 0x8:  # Close
+                    break
+                if opcode == 0x9:  # Ping -> Pong
+                    _send_ws_frame(sock, 0xA, payload[:125])
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+
+                if opcode in (0x1, 0x2):
+                    if fin:
+                        self._handle_message(opcode, payload)
+                    else:
+                        frag_opcode = opcode
+                        frag_buf = bytearray(payload)
+                elif opcode == 0x0 and frag_opcode:
+                    frag_buf.extend(payload)
+                    if fin:
+                        self._handle_message(frag_opcode, bytes(frag_buf))
+                        frag_opcode = 0
+                        frag_buf.clear()
+
+            # Socket closed: close cleanly and allow auto-reconnect if still generating
+            try:
+                sock.close()
+            except OSError:
+                pass
+            if self._sock is sock:
+                self._sock = None
+            self._leftover.clear()
 
     def _handle_message(self, opcode: int, payload: bytes) -> None:
         if opcode == 0x2:
@@ -1546,7 +1714,10 @@ class _ComfyWSListener:
             return
 
         if msg_type == "executing":
+            self._last_event_t = time.monotonic()
             node = data.get("node")
+            if node is None:
+                node = data.get("display_node")
             info = self._tracker.on_executing(str(node) if node is not None else None)
             if self._on_progress:
                 self._on_progress(info)
@@ -1556,11 +1727,25 @@ class _ComfyWSListener:
             val = data.get("value")
             mx = data.get("max")
             if isinstance(val, (int, float)) and isinstance(mx, (int, float)) and mx > 0:
+                self._last_event_t = time.monotonic()
                 info = self._tracker.on_progress(
                     int(val), int(mx), data.get("node")
                 )
                 if self._on_progress:
                     self._on_progress(info)
+        elif msg_type == "progress_state":
+            nodes = data.get("nodes")
+            if isinstance(nodes, dict):
+                for nid, ninfo in nodes.items():
+                    if isinstance(ninfo, dict) and ninfo.get("state") == "running":
+                        val = ninfo.get("value")
+                        mx = ninfo.get("max")
+                        if isinstance(val, (int, float)) and isinstance(mx, (int, float)) and mx > 0:
+                            self._last_event_t = time.monotonic()
+                            info = self._tracker.on_progress(int(val), int(mx), str(nid))
+                            if self._on_progress:
+                                self._on_progress(info)
+                        break
         elif msg_type == "execution_error":
             node_type = data.get("node_type") or ""
             exc_msg = str(data.get("exception_message") or "").strip()
@@ -1616,317 +1801,263 @@ class ComfyClient:
             else:
                 gpu_name = f"{raw_name} ({int(round(vram_gb))} GB)" if vram_gb > 0 else raw_name
 
+        # Fetch /queue and all /object_info/* capabilities in parallel (5x faster over cloudflared)
+        def _fetch_opt(path: str) -> Any:
+            try:
+                return _http_json(f"{url}{path}", timeout=timeout, retries=1)
+            except Exception:
+                return None
+
+        probe_paths = {
+            "queue": "/queue",
+            "ckpt": "/object_info/CheckpointLoaderSimple",
+            "pulid": "/object_info/PulidModelLoader",
+            "ipa_loader": "/object_info/IPAdapterModelLoader",
+            "clip_vision": "/object_info/CLIPVisionLoader",
+            "ipa_adv": "/object_info/IPAdapterAdvanced",
+            "det": "/object_info/UltralyticsDetectorProvider",
+            "fd": "/object_info/FaceDetailer",
+            "sam": "/object_info/SAMLoader",
+            "pag": "/object_info/PerturbedAttentionGuidance",
+            "tvae": "/object_info/VAEDecodeTiled",
+            "vae": "/object_info/VAELoader",
+            "flux_g": "/object_info/FluxGuidance",
+            "lora": "/object_info/LoraLoaderModelOnly",
+            "up": "/object_info/UpscaleModelLoader",
+            "iid": "/object_info/InstantIDModelLoader",
+            "cn": "/object_info/ControlNetLoader",
+            "apply_iid": "/object_info/ApplyInstantID",
+            "solid_mask": "/object_info/SolidMask",
+        }
+        probes: dict[str, Any] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            fut_map = {ex.submit(_fetch_opt, p): key for key, p in probe_paths.items()}
+            for fut in concurrent.futures.as_completed(fut_map):
+                probes[fut_map[fut]] = fut.result()
+
         queue_size = 0
-        try:
-            q_data = _http_json(f"{url}/queue", timeout=timeout)
-            if isinstance(q_data, dict):
-                running = q_data.get("queue_running", [])
-                pending = q_data.get("queue_pending", [])
-                queue_size = (len(running) if isinstance(running, list) else 0) + (
-                    len(pending) if isinstance(pending, list) else 0
-                )
-        except Exception:
-            queue_size = 0
+        q_data = probes.get("queue")
+        if isinstance(q_data, dict):
+            running = q_data.get("queue_running", [])
+            pending = q_data.get("queue_pending", [])
+            queue_size = (len(running) if isinstance(running, list) else 0) + (
+                len(pending) if isinstance(pending, list) else 0
+            )
 
         checkpoint_file = DEFAULT_CHECKPOINT
         sd15_checkpoint_file = ""
         flux_checkpoint_file = ""
         model_name = "SDXL"
-        try:
-            ckpt_info = _http_json(
-                f"{url}/object_info/CheckpointLoaderSimple", timeout=timeout
-            )
-            ckpts = _extract_combo_choices(
-                ckpt_info, "CheckpointLoaderSimple", "ckpt_name"
-            )
-            if ckpts:
-                if DEFAULT_SD15_CHECKPOINT in ckpts:
-                    sd15_checkpoint_file = DEFAULT_SD15_CHECKPOINT
-                else:
-                    sd15_checkpoint_file = next(
-                        (c for c in ckpts if "realistic_vision" in c.lower() or "sd15" in c.lower()),
-                        "",
-                    )
-                if DEFAULT_FLUX_CHECKPOINT in ckpts:
-                    flux_checkpoint_file = DEFAULT_FLUX_CHECKPOINT
-                else:
-                    flux_checkpoint_file = next(
-                        (c for c in ckpts if "flux" in c.lower()),
-                        "",
-                    )
-                if DEFAULT_CHECKPOINT in ckpts:
-                    checkpoint_file = DEFAULT_CHECKPOINT
-                else:
-                    sdxl_cand = next(
-                        (
-                            c
-                            for c in ckpts
-                            if c not in (sd15_checkpoint_file, flux_checkpoint_file)
-                        ),
-                        "",
-                    )
-                    checkpoint_file = sdxl_cand or ckpts[0]
-                primary_name = flux_checkpoint_file or checkpoint_file or sd15_checkpoint_file
-                model_name = Path(primary_name).stem
-                if flux_checkpoint_file and checkpoint_file and flux_checkpoint_file != checkpoint_file:
-                    model_name = f"FLUX.1 + {Path(checkpoint_file).stem}"
-        except Exception:
-            pass
+        ckpts = _extract_combo_choices(
+            probes.get("ckpt"), "CheckpointLoaderSimple", "ckpt_name"
+        )
+        if ckpts:
+            if DEFAULT_SD15_CHECKPOINT in ckpts:
+                sd15_checkpoint_file = DEFAULT_SD15_CHECKPOINT
+            else:
+                sd15_checkpoint_file = next(
+                    (c for c in ckpts if "realistic_vision" in c.lower() or "sd15" in c.lower()),
+                    "",
+                )
+            if DEFAULT_FLUX_CHECKPOINT in ckpts:
+                flux_checkpoint_file = DEFAULT_FLUX_CHECKPOINT
+            else:
+                flux_checkpoint_file = next(
+                    (c for c in ckpts if "flux" in c.lower()),
+                    "",
+                )
+            if DEFAULT_CHECKPOINT in ckpts:
+                checkpoint_file = DEFAULT_CHECKPOINT
+            else:
+                sdxl_cand = next(
+                    (
+                        c
+                        for c in ckpts
+                        if c not in (sd15_checkpoint_file, flux_checkpoint_file)
+                    ),
+                    "",
+                )
+                checkpoint_file = sdxl_cand or ckpts[0]
+            primary_name = flux_checkpoint_file or checkpoint_file or sd15_checkpoint_file
+            model_name = Path(primary_name).stem
+            if flux_checkpoint_file and checkpoint_file and flux_checkpoint_file != checkpoint_file:
+                model_name = f"FLUX.1 + {Path(checkpoint_file).stem}"
 
         pulid_available = False
         pulid_file = DEFAULT_PULID_FILE
-        try:
-            pulid_info = _http_json(
-                f"{url}/object_info/PulidModelLoader", timeout=timeout
+        pulids = _extract_combo_choices(
+            probes.get("pulid"), "PulidModelLoader", "pulid_file"
+        )
+        if pulids:
+            pulid_available = True
+            pulid_file = (
+                DEFAULT_PULID_FILE if DEFAULT_PULID_FILE in pulids else pulids[0]
             )
-            pulids = _extract_combo_choices(
-                pulid_info, "PulidModelLoader", "pulid_file"
-            )
-            if pulids:
-                pulid_available = True
-                pulid_file = (
-                    DEFAULT_PULID_FILE if DEFAULT_PULID_FILE in pulids else pulids[0]
-                )
-        except Exception:
-            pulid_available = False
 
         ipadapter_available = False
         ipadapter_file = ""
         clip_vision_file = ""
         ipadapter_defaults: dict[str, Any] = {}
-        try:
-            ipa_loader_info = _http_json(
-                f"{url}/object_info/IPAdapterModelLoader", timeout=timeout
+        ipadapter_supports_mask = False
+        ipa_files = _extract_combo_choices(
+            probes.get("ipa_loader"), "IPAdapterModelLoader", "ipadapter_file"
+        )
+        clip_files = _extract_combo_choices(
+            probes.get("clip_vision"), "CLIPVisionLoader", "clip_name"
+        )
+        chosen_ipa = (
+            DEFAULT_IPADAPTER_FILE
+            if DEFAULT_IPADAPTER_FILE in ipa_files
+            else next((f for f in ipa_files if "sdxl" in f.lower()), "")
+        )
+        chosen_clip = (
+            DEFAULT_CLIP_VISION_FILE
+            if DEFAULT_CLIP_VISION_FILE in clip_files
+            else next((f for f in clip_files if "vit-h" in f.lower() or "laion" in f.lower()), clip_files[0] if clip_files else "")
+        )
+        ipa_adv_info = probes.get("ipa_adv")
+        if chosen_ipa and chosen_clip and isinstance(ipa_adv_info, dict) and "IPAdapterAdvanced" in ipa_adv_info:
+            ipadapter_available = True
+            ipadapter_file = chosen_ipa
+            clip_vision_file = chosen_clip
+            ipadapter_defaults = _extract_required_defaults(
+                ipa_adv_info, "IPAdapterAdvanced"
             )
-            ipa_files = _extract_combo_choices(
-                ipa_loader_info, "IPAdapterModelLoader", "ipadapter_file"
+            ipa_opt = ((ipa_adv_info.get("IPAdapterAdvanced") or {}).get("input") or {}).get("optional") or {}
+            solid_info = probes.get("solid_mask")
+            ipadapter_supports_mask = (
+                "attn_mask" in ipa_opt
+                and isinstance(solid_info, dict)
+                and "SolidMask" in solid_info
             )
-            clip_info = _http_json(
-                f"{url}/object_info/CLIPVisionLoader", timeout=timeout
-            )
-            clip_files = _extract_combo_choices(
-                clip_info, "CLIPVisionLoader", "clip_name"
-            )
-            chosen_ipa = (
-                DEFAULT_IPADAPTER_FILE
-                if DEFAULT_IPADAPTER_FILE in ipa_files
-                else next((f for f in ipa_files if "sdxl" in f.lower()), "")
-            )
-            chosen_clip = (
-                DEFAULT_CLIP_VISION_FILE
-                if DEFAULT_CLIP_VISION_FILE in clip_files
-                else next((f for f in clip_files if "vit-h" in f.lower() or "laion" in f.lower()), clip_files[0] if clip_files else "")
-            )
-            if chosen_ipa and chosen_clip:
-                ipa_adv_info = _http_json(
-                    f"{url}/object_info/IPAdapterAdvanced", timeout=timeout
-                )
-                if isinstance(ipa_adv_info, dict) and "IPAdapterAdvanced" in ipa_adv_info:
-                    ipadapter_available = True
-                    ipadapter_file = chosen_ipa
-                    clip_vision_file = chosen_clip
-                    ipadapter_defaults = _extract_required_defaults(
-                        ipa_adv_info, "IPAdapterAdvanced"
-                    )
-        except Exception:
-            ipadapter_available = False
 
         face_detailer_available = False
         face_detailer_model = ""
         hand_detailer_model = ""
         face_detailer_defaults: dict[str, Any] = {}
         sam_model = ""
-        try:
-            det_info = _http_json(
-                f"{url}/object_info/UltralyticsDetectorProvider", timeout=timeout
+        det_models = _extract_combo_choices(
+            probes.get("det"), "UltralyticsDetectorProvider", "model_name"
+        )
+        chosen_det = ""
+        if DEFAULT_FACE_BBOX in det_models:
+            chosen_det = DEFAULT_FACE_BBOX
+        else:
+            for m in det_models:
+                if "face" in m.lower():
+                    chosen_det = m
+                    break
+        if DEFAULT_HAND_BBOX in det_models:
+            hand_detailer_model = DEFAULT_HAND_BBOX
+        else:
+            for m in det_models:
+                if "hand" in m.lower():
+                    hand_detailer_model = m
+                    break
+        fd_info = probes.get("fd")
+        if (chosen_det or hand_detailer_model) and isinstance(fd_info, dict) and "FaceDetailer" in fd_info:
+            face_detailer_available = bool(chosen_det)
+            face_detailer_model = chosen_det
+            face_detailer_defaults = _extract_required_defaults(
+                fd_info, "FaceDetailer"
             )
-            det_models = _extract_combo_choices(
-                det_info, "UltralyticsDetectorProvider", "model_name"
+            sam_files = _extract_combo_choices(
+                probes.get("sam"), "SAMLoader", "model_name"
             )
-            chosen_det = ""
-            if DEFAULT_FACE_BBOX in det_models:
-                chosen_det = DEFAULT_FACE_BBOX
-            else:
-                for m in det_models:
-                    if "face" in m.lower():
-                        chosen_det = m
-                        break
-            if DEFAULT_HAND_BBOX in det_models:
-                hand_detailer_model = DEFAULT_HAND_BBOX
-            else:
-                for m in det_models:
-                    if "hand" in m.lower():
-                        hand_detailer_model = m
-                        break
-            if chosen_det or hand_detailer_model:
-                fd_info = _http_json(
-                    f"{url}/object_info/FaceDetailer", timeout=timeout
-                )
-                if isinstance(fd_info, dict) and "FaceDetailer" in fd_info:
-                    face_detailer_available = bool(chosen_det)
-                    face_detailer_model = chosen_det
-                    face_detailer_defaults = _extract_required_defaults(
-                        fd_info, "FaceDetailer"
-                    )
-                    try:
-                        sam_info = _http_json(
-                            f"{url}/object_info/SAMLoader", timeout=timeout
-                        )
-                        sam_files = _extract_combo_choices(
-                            sam_info, "SAMLoader", "model_name"
-                        )
-                        if DEFAULT_SAM_MODEL in sam_files:
-                            sam_model = DEFAULT_SAM_MODEL
-                        elif sam_files:
-                            sam_model = sam_files[0]
-                    except Exception:
-                        sam_model = ""
-        except Exception:
-            face_detailer_available = False
-            hand_detailer_model = ""
+            if DEFAULT_SAM_MODEL in sam_files:
+                sam_model = DEFAULT_SAM_MODEL
+            elif sam_files:
+                sam_model = sam_files[0]
 
-        pag_available = False
-        try:
-            pag_info = _http_json(
-                f"{url}/object_info/PerturbedAttentionGuidance", timeout=timeout
-            )
-            pag_available = (
-                isinstance(pag_info, dict) and "PerturbedAttentionGuidance" in pag_info
-            )
-        except Exception:
-            pag_available = False
+        pag_info = probes.get("pag")
+        pag_available = isinstance(pag_info, dict) and "PerturbedAttentionGuidance" in pag_info
 
-        tiled_vae_available = False
-        try:
-            tvae_info = _http_json(
-                f"{url}/object_info/VAEDecodeTiled", timeout=timeout
-            )
-            tiled_vae_available = (
-                isinstance(tvae_info, dict) and "VAEDecodeTiled" in tvae_info
-            )
-        except Exception:
-            tiled_vae_available = False
+        tvae_info = probes.get("tvae")
+        tiled_vae_available = isinstance(tvae_info, dict) and "VAEDecodeTiled" in tvae_info
 
         vae_file = ""
         sd15_vae_file = ""
-        try:
-            vae_info = _http_json(f"{url}/object_info/VAELoader", timeout=timeout)
-            vaes = _extract_combo_choices(vae_info, "VAELoader", "vae_name")
-            if DEFAULT_VAE_FILE in vaes:
-                vae_file = DEFAULT_VAE_FILE
-            else:
-                vae_file = next(
-                    (v for v in vaes if "sdxl" in v.lower() and "fp16" in v.lower()),
-                    "",
-                )
-            if DEFAULT_SD15_VAE in vaes:
-                sd15_vae_file = DEFAULT_SD15_VAE
-            else:
-                sd15_vae_file = next(
-                    (v for v in vaes if "ft-mse" in v.lower() or "840000" in v.lower()),
-                    "",
-                )
-        except Exception:
-            vae_file = ""
-            sd15_vae_file = ""
+        vaes = _extract_combo_choices(probes.get("vae"), "VAELoader", "vae_name")
+        if DEFAULT_VAE_FILE in vaes:
+            vae_file = DEFAULT_VAE_FILE
+        else:
+            vae_file = next(
+                (v for v in vaes if "sdxl" in v.lower() and "fp16" in v.lower()),
+                "",
+            )
+        if DEFAULT_SD15_VAE in vaes:
+            sd15_vae_file = DEFAULT_SD15_VAE
+        else:
+            sd15_vae_file = next(
+                (v for v in vaes if "ft-mse" in v.lower() or "840000" in v.lower()),
+                "",
+            )
 
-        flux_nodes_available = False
-        if flux_checkpoint_file:
-            try:
-                fg_info = _http_json(
-                    f"{url}/object_info/FluxGuidance", timeout=timeout
-                )
-                flux_nodes_available = (
-                    isinstance(fg_info, dict) and "FluxGuidance" in fg_info
-                )
-            except Exception:
-                flux_nodes_available = False
+        fg_info = probes.get("flux_g")
+        flux_nodes_available = bool(
+            flux_checkpoint_file and isinstance(fg_info, dict) and "FluxGuidance" in fg_info
+        )
 
         detail_lora_file = ""
         lightning_lora_file = ""
-        try:
-            lora_info = _http_json(
-                f"{url}/object_info/LoraLoaderModelOnly", timeout=timeout
+        loras = _extract_combo_choices(
+            probes.get("lora"), "LoraLoaderModelOnly", "lora_name"
+        )
+        if DEFAULT_DETAIL_LORA in loras:
+            detail_lora_file = DEFAULT_DETAIL_LORA
+        else:
+            detail_lora_file = next(
+                (l for l in loras if "detail" in l.lower() and "xl" in l.lower()),
+                "",
             )
-            loras = _extract_combo_choices(
-                lora_info, "LoraLoaderModelOnly", "lora_name"
+        if DEFAULT_LIGHTNING_LORA in loras:
+            lightning_lora_file = DEFAULT_LIGHTNING_LORA
+        else:
+            lightning_lora_file = next(
+                (l for l in loras if "lightning" in l.lower() and "4step" in l.lower()),
+                "",
             )
-            if DEFAULT_DETAIL_LORA in loras:
-                detail_lora_file = DEFAULT_DETAIL_LORA
-            else:
-                detail_lora_file = next(
-                    (l for l in loras if "detail" in l.lower() and "xl" in l.lower()),
-                    "",
-                )
-            if DEFAULT_LIGHTNING_LORA in loras:
-                lightning_lora_file = DEFAULT_LIGHTNING_LORA
-            else:
-                lightning_lora_file = next(
-                    (l for l in loras if "lightning" in l.lower() and "4step" in l.lower()),
-                    "",
-                )
-        except Exception:
-            detail_lora_file = ""
-            lightning_lora_file = ""
 
         upscaler_file = ""
-        try:
-            up_info = _http_json(
-                f"{url}/object_info/UpscaleModelLoader", timeout=timeout
+        upscalers = _extract_combo_choices(
+            probes.get("up"), "UpscaleModelLoader", "model_name"
+        )
+        if DEFAULT_UPSCALER_FILE in upscalers:
+            upscaler_file = DEFAULT_UPSCALER_FILE
+        else:
+            upscaler_file = next(
+                (u for u in upscalers if "siax" in u.lower() or "ultrasharp" in u.lower()),
+                upscalers[0] if upscalers else "",
             )
-            upscalers = _extract_combo_choices(
-                up_info, "UpscaleModelLoader", "model_name"
-            )
-            if DEFAULT_UPSCALER_FILE in upscalers:
-                upscaler_file = DEFAULT_UPSCALER_FILE
-            else:
-                upscaler_file = next(
-                    (u for u in upscalers if "siax" in u.lower() or "ultrasharp" in u.lower()),
-                    upscalers[0] if upscalers else "",
-                )
-        except Exception:
-            upscaler_file = ""
 
         instantid_available = False
         instantid_file = ""
         instantid_controlnet_file = ""
         instantid_defaults: dict[str, Any] = {}
-        try:
-            iid_info = _http_json(
-                f"{url}/object_info/InstantIDModelLoader", timeout=timeout
+        iid_files = _extract_combo_choices(
+            probes.get("iid"), "InstantIDModelLoader", "instantid_file"
+        )
+        cn_files = _extract_combo_choices(
+            probes.get("cn"), "ControlNetLoader", "control_net_name"
+        )
+        chosen_iid = (
+            DEFAULT_INSTANTID_FILE
+            if DEFAULT_INSTANTID_FILE in iid_files
+            else (iid_files[0] if iid_files else "")
+        )
+        chosen_cn = (
+            DEFAULT_INSTANTID_CONTROLNET
+            if DEFAULT_INSTANTID_CONTROLNET in cn_files
+            else next((c for c in cn_files if "instantid" in c.lower()), "")
+        )
+        apply_iid_info = probes.get("apply_iid")
+        if chosen_iid and chosen_cn and isinstance(apply_iid_info, dict) and "ApplyInstantID" in apply_iid_info:
+            instantid_available = True
+            instantid_file = chosen_iid
+            instantid_controlnet_file = chosen_cn
+            instantid_defaults = _extract_required_defaults(
+                apply_iid_info, "ApplyInstantID"
             )
-            iid_files = _extract_combo_choices(
-                iid_info, "InstantIDModelLoader", "instantid_file"
-            )
-            cn_info = _http_json(
-                f"{url}/object_info/ControlNetLoader", timeout=timeout
-            )
-            cn_files = _extract_combo_choices(
-                cn_info, "ControlNetLoader", "control_net_name"
-            )
-            chosen_iid = (
-                DEFAULT_INSTANTID_FILE
-                if DEFAULT_INSTANTID_FILE in iid_files
-                else (iid_files[0] if iid_files else "")
-            )
-            chosen_cn = (
-                DEFAULT_INSTANTID_CONTROLNET
-                if DEFAULT_INSTANTID_CONTROLNET in cn_files
-                else next((c for c in cn_files if "instantid" in c.lower()), "")
-            )
-            if chosen_iid and chosen_cn:
-                apply_iid_info = _http_json(
-                    f"{url}/object_info/ApplyInstantID", timeout=timeout
-                )
-                if isinstance(apply_iid_info, dict) and "ApplyInstantID" in apply_iid_info:
-                    instantid_available = True
-                    instantid_file = chosen_iid
-                    instantid_controlnet_file = chosen_cn
-                    instantid_defaults = _extract_required_defaults(
-                        apply_iid_info, "ApplyInstantID"
-                    )
-        except Exception:
-            instantid_available = False
 
         engines: list[str] = []
         if flux_checkpoint_file and flux_nodes_available:
@@ -1980,6 +2111,7 @@ class ComfyClient:
             ipadapter_file=ipadapter_file,
             clip_vision_file=clip_vision_file,
             ipadapter_defaults=ipadapter_defaults,
+            ipadapter_supports_mask=ipadapter_supports_mask,
             instantid_available=instantid_available,
             instantid_file=instantid_file,
             instantid_controlnet_file=instantid_controlnet_file,
@@ -2078,6 +2210,8 @@ class ComfyClient:
         ipadapter_file: str = "",
         clip_vision_file: str = "",
         ipadapter_defaults: dict[str, Any] | None = None,
+        ipadapter_supports_mask: bool = False,
+        multi_person_refs: bool = False,
         instantid_file: str = "",
         instantid_controlnet_file: str = "",
         instantid_defaults: dict[str, Any] | None = None,
@@ -2420,7 +2554,68 @@ class ComfyClient:
                 }
                 image_ref = [batch_id, 0]
 
-            if allow_ipadapter:
+            use_regional_two_people = (
+                multi_person_refs
+                and len(load_ids) >= 2
+                and allow_ipadapter
+                and ipadapter_supports_mask
+            )
+
+            if use_regional_two_people:
+                # Two distinct people (e.g. Morgenshtern + Slava Marlow): inject each person into
+                # their own feathered spatial half via masked IP-Adapter so faces never blend together.
+                half_w = max(64, int(round(width * 0.56)))
+                right_x = max(0, width - half_w)
+                feather_px = max(32, int(round(width * 0.08)))
+
+                workflow["70"] = {
+                    "class_type": "SolidMask",
+                    "inputs": {"value": 0.0, "width": width, "height": height},
+                }
+                workflow["71"] = {
+                    "class_type": "SolidMask",
+                    "inputs": {"value": 1.0, "width": half_w, "height": height},
+                }
+                workflow["72"] = {
+                    "class_type": "MaskComposite",
+                    "inputs": {
+                        "destination": ["70", 0],
+                        "source": ["71", 0],
+                        "x": 0,
+                        "y": 0,
+                        "operation": "add",
+                    },
+                }
+                workflow["73"] = {
+                    "class_type": "MaskComposite",
+                    "inputs": {
+                        "destination": ["70", 0],
+                        "source": ["71", 0],
+                        "x": right_x,
+                        "y": 0,
+                        "operation": "add",
+                    },
+                }
+                workflow["74"] = {
+                    "class_type": "FeatherMask",
+                    "inputs": {
+                        "mask": ["72", 0],
+                        "left": 0,
+                        "top": 0,
+                        "right": feather_px,
+                        "bottom": 0,
+                    },
+                }
+                workflow["75"] = {
+                    "class_type": "FeatherMask",
+                    "inputs": {
+                        "mask": ["73", 0],
+                        "left": feather_px,
+                        "top": 0,
+                        "right": 0,
+                        "bottom": 0,
+                    },
+                }
                 workflow["14"] = {
                     "class_type": "IPAdapterModelLoader",
                     "inputs": {"ipadapter_file": ipadapter_file},
@@ -2429,91 +2624,145 @@ class ComfyClient:
                     "class_type": "CLIPVisionLoader",
                     "inputs": {"clip_name": clip_vision_file},
                 }
-                ipa_inputs: dict[str, Any] = dict(ipadapter_defaults or {})
-                ipa_inputs.update(
+                ipa_left: dict[str, Any] = dict(ipadapter_defaults or {})
+                ipa_left.update(
                     {
                         "model": model_ref,
                         "ipadapter": ["14", 0],
                         "clip_vision": ["15", 0],
-                        "image": image_ref,
-                        "weight": 0.30 if allow_instantid else 0.32,
-                        "weight_type": "ease in-out",
+                        "image": [load_ids[0], 0],
+                        "attn_mask": ["74", 0],
+                        "weight": 0.72,
+                        "weight_type": "linear",
                         "combine_embeds": "average",
                         "start_at": 0.0,
-                        "end_at": 0.55,
-                        "embeds_scaling": "V only",
+                        "end_at": 0.85,
+                        "embeds_scaling": "K+V",
                     }
                 )
                 workflow["16"] = {
                     "class_type": "IPAdapterAdvanced",
-                    "inputs": ipa_inputs,
+                    "inputs": ipa_left,
                 }
-                model_ref = ["16", 0]
-
-            if allow_pulid:
-                workflow["10"] = {
-                    "class_type": "PulidModelLoader",
-                    "inputs": {"pulid_file": pulid_file},
-                }
-                workflow["11"] = {
-                    "class_type": "PulidEvaClipLoader",
-                    "inputs": {},
-                }
-                workflow["12"] = {
-                    "class_type": "PulidInsightFaceLoader",
-                    "inputs": {"provider": insightface_provider},
-                }
-                workflow["13"] = {
-                    "class_type": "ApplyPulid",
-                    "inputs": {
-                        "model": model_ref,
-                        "pulid": ["10", 0],
-                        "eva_clip": ["11", 0],
-                        "face_analysis": ["12", 0],
-                        "image": image_ref,
-                        "method": "fidelity",
-                        "weight": 0.82 if allow_instantid else 0.90,
-                        "start_at": 0.08,
-                        "end_at": 1.0,
-                    },
-                }
-                model_ref = ["13", 0]
-
-            if allow_instantid:
-                workflow["55"] = {
-                    "class_type": "InstantIDModelLoader",
-                    "inputs": {"instantid_file": instantid_file},
-                }
-                workflow["56"] = {
-                    "class_type": "InstantIDFaceAnalysis",
-                    "inputs": {"provider": insightface_provider},
-                }
-                workflow["57"] = {
-                    "class_type": "ControlNetLoader",
-                    "inputs": {"control_net_name": instantid_controlnet_file},
-                }
-                iid_inputs: dict[str, Any] = dict(instantid_defaults or {})
-                iid_inputs.update(
+                ipa_right: dict[str, Any] = dict(ipadapter_defaults or {})
+                ipa_right.update(
                     {
-                        "instantid": ["55", 0],
-                        "insightface": ["56", 0],
-                        "control_net": ["57", 0],
-                        "image": primary_ref,
-                        "model": model_ref,
-                        "positive": pos_ref,
-                        "negative": neg_ref,
-                        "weight": 0.42 if allow_pulid else 0.75,
+                        "model": ["16", 0],
+                        "ipadapter": ["14", 0],
+                        "clip_vision": ["15", 0],
+                        "image": [load_ids[1], 0],
+                        "attn_mask": ["75", 0],
+                        "weight": 0.72,
+                        "weight_type": "linear",
+                        "combine_embeds": "average",
                         "start_at": 0.0,
-                        "end_at": 0.65,
+                        "end_at": 0.85,
+                        "embeds_scaling": "K+V",
                     }
                 )
-                workflow["58"] = {
-                    "class_type": "ApplyInstantID",
-                    "inputs": iid_inputs,
+                workflow["18"] = {
+                    "class_type": "IPAdapterAdvanced",
+                    "inputs": ipa_right,
                 }
-                model_ref = ["58", 0]
-                pos_ref = ["58", 1]
-                neg_ref = ["58", 2]
+                model_ref = ["18", 0]
+            else:
+                # Single person (or multiple angles of the same person): full identity stack
+                single_img_ref = primary_ref if multi_person_refs else image_ref
+
+                if allow_ipadapter:
+                    workflow["14"] = {
+                        "class_type": "IPAdapterModelLoader",
+                        "inputs": {"ipadapter_file": ipadapter_file},
+                    }
+                    workflow["15"] = {
+                        "class_type": "CLIPVisionLoader",
+                        "inputs": {"clip_name": clip_vision_file},
+                    }
+                    ipa_inputs: dict[str, Any] = dict(ipadapter_defaults or {})
+                    ipa_inputs.update(
+                        {
+                            "model": model_ref,
+                            "ipadapter": ["14", 0],
+                            "clip_vision": ["15", 0],
+                            "image": single_img_ref,
+                            "weight": 0.30 if allow_instantid else 0.32,
+                            "weight_type": "ease in-out",
+                            "combine_embeds": "average",
+                            "start_at": 0.0,
+                            "end_at": 0.55,
+                            "embeds_scaling": "V only",
+                        }
+                    )
+                    workflow["16"] = {
+                        "class_type": "IPAdapterAdvanced",
+                        "inputs": ipa_inputs,
+                    }
+                    model_ref = ["16", 0]
+
+                if allow_pulid:
+                    workflow["10"] = {
+                        "class_type": "PulidModelLoader",
+                        "inputs": {"pulid_file": pulid_file},
+                    }
+                    workflow["11"] = {
+                        "class_type": "PulidEvaClipLoader",
+                        "inputs": {},
+                    }
+                    workflow["12"] = {
+                        "class_type": "PulidInsightFaceLoader",
+                        "inputs": {"provider": insightface_provider},
+                    }
+                    workflow["13"] = {
+                        "class_type": "ApplyPulid",
+                        "inputs": {
+                            "model": model_ref,
+                            "pulid": ["10", 0],
+                            "eva_clip": ["11", 0],
+                            "face_analysis": ["12", 0],
+                            "image": single_img_ref,
+                            "method": "fidelity",
+                            "weight": 0.82 if allow_instantid else 0.90,
+                            "start_at": 0.08,
+                            "end_at": 1.0,
+                        },
+                    }
+                    model_ref = ["13", 0]
+
+                if allow_instantid:
+                    workflow["55"] = {
+                        "class_type": "InstantIDModelLoader",
+                        "inputs": {"instantid_file": instantid_file},
+                    }
+                    workflow["56"] = {
+                        "class_type": "InstantIDFaceAnalysis",
+                        "inputs": {"provider": insightface_provider},
+                    }
+                    workflow["57"] = {
+                        "class_type": "ControlNetLoader",
+                        "inputs": {"control_net_name": instantid_controlnet_file},
+                    }
+                    iid_inputs: dict[str, Any] = dict(instantid_defaults or {})
+                    iid_inputs.update(
+                        {
+                            "instantid": ["55", 0],
+                            "insightface": ["56", 0],
+                            "control_net": ["57", 0],
+                            "image": primary_ref,
+                            "model": model_ref,
+                            "positive": pos_ref,
+                            "negative": neg_ref,
+                            "weight": 0.42 if allow_pulid else 0.75,
+                            "start_at": 0.0,
+                            "end_at": 0.65,
+                        }
+                    )
+                    workflow["58"] = {
+                        "class_type": "ApplyInstantID",
+                        "inputs": iid_inputs,
+                    }
+                    model_ref = ["58", 0]
+                    pos_ref = ["58", 1]
+                    neg_ref = ["58", 2]
 
         pag_scale = float(preset.get("pag_scale", 0.0))
         if allow_pag and pag_scale > 0:
@@ -2811,12 +3060,14 @@ class ComfyClient:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_preview: Callable[[bytes, str], None] | None = None,
         on_remote_files: Callable[[dict[str, Any]], None] | None = None,
+        on_resolved_people: Callable[[list[str]], None] | None = None,
         base_image_path: str | None = None,
         edit_denoise: float = 0.62,
         poll_timeout: float = 360.0,
         local_tier: int | None = None,
+        smart_web_refs: bool = True,
     ) -> Image.Image:
-        """Run a full ComfyUI generation with real-time WebSocket progress, ETA, and live preview."""
+        """Run a full ComfyUI generation with smart internet person lookup, real-time WS+HTTP progress, and preview."""
         url = _normalize_url(base_url)
         if not url:
             raise ComfyError("URL сервера не указан")
@@ -2837,21 +3088,62 @@ class ComfyClient:
             if not status.online:
                 raise ComfyError(status.error or "Сервер ComfyUI недоступен")
 
-        uploaded_refs: list[str] = []
         valid_refs = [p for p in ref_images if p and Path(p).is_file()]
-        if valid_refs:
-            if local_tier == 1:
+        auto_people_names: list[str] = []
+        auto_ref_paths: list[str] = []
+        multi_person_refs = False
+        prompt_for_translation = prompt
+
+        # Smart prompt preprocessing: fix wrong keyboard layout & auto-find real people in the internet
+        can_use_identity_nodes = (
+            local_tier != 1
+            and (status.pulid_available or status.instantid_available or status.ipadapter_available)
+        )
+        if smart_web_refs and not valid_refs and not base_image_path:
+            check_cancel()
+            try:
+                resolved = resolve_prompt_people(
+                    prompt,
+                    fetch_refs=can_use_identity_nodes,
+                    max_people=2,
+                    cancel_event=cancel_event,
+                    on_stage=lambda s: report(s, percent=1),
+                )
+                prompt_for_translation = resolved.cleaned_prompt
+                for person in resolved.people:
+                    if person.ref_image_path and Path(person.ref_image_path).is_file():
+                        auto_ref_paths.append(person.ref_image_path)
+                        auto_people_names.append(person.canonical_en)
+                if len(auto_ref_paths) >= 2:
+                    multi_person_refs = True
+                if auto_people_names and on_resolved_people:
+                    on_resolved_people(auto_people_names)
+            except GenerationCancelled:
+                raise
+            except Exception:
+                # Never fail generation if internet lookup is unavailable
+                prompt_for_translation, _ = fix_keyboard_layout(prompt)
+        else:
+            prompt_for_translation, _ = fix_keyboard_layout(prompt)
+
+        effective_refs = valid_refs if valid_refs else auto_ref_paths
+        uploaded_refs: list[str] = []
+        if effective_refs:
+            if valid_refs and local_tier == 1:
                 raise ComfyError(
                     "На уровне «Минимум» (1) перенос лица по фото отключён. "
                     "Передвинь ползунок в разделе «Локально» на уровень 2 («Базовый») или выше."
                 )
-            if not status.pulid_available and not status.instantid_available:
+            if valid_refs and not status.pulid_available and not status.instantid_available:
                 raise ComfyError(
                     "На сервере ComfyUI не установлен PuLID/InstantID. "
                     "Запусти актуальный скрипт из раздела «Сервер» или «Локально»."
                 )
-            report(f"Загрузка референсов ({min(len(valid_refs), 4)})...")
-            for ref_path in valid_refs[:4]:
+            if auto_people_names:
+                report(f"Загрузка найденных референсов ({', '.join(auto_people_names)})...")
+            else:
+                report(f"Загрузка референсов ({min(len(effective_refs), 4)})...")
+            for ref_path in effective_refs[:4]:
                 check_cancel()
                 uploaded_refs.append(
                     ComfyClient.upload_image(url, ref_path, cancel_event=cancel_event)
@@ -2866,11 +3158,17 @@ class ComfyClient:
             )
 
         check_cancel()
-        effective_prompt = prompt
-        if _CYRILLIC_RE.search(prompt):
+        effective_prompt = prompt_for_translation
+        if _CYRILLIC_RE.search(prompt_for_translation):
             report("Перевод промпта на английский...")
             effective_prompt = translate_prompt_to_english(
-                prompt, cancel_event=cancel_event
+                prompt_for_translation, cancel_event=cancel_event
+            )
+        if multi_person_refs and len(auto_people_names) >= 2:
+            # Reinforce two-person spatial composition so SDXL draws both subjects clearly
+            effective_prompt = (
+                f"Two distinct people in one scene: on the left {auto_people_names[0]}, "
+                f"on the right {auto_people_names[1]}. {effective_prompt}"
             )
         effective_prompt = _enhance_prompt_for_sdxl(effective_prompt)
 
@@ -2898,6 +3196,8 @@ class ComfyClient:
                 status.clip_vision_file if status.ipadapter_available else ""
             ),
             ipadapter_defaults=status.ipadapter_defaults,
+            ipadapter_supports_mask=status.ipadapter_supports_mask,
+            multi_person_refs=multi_person_refs,
             instantid_file=(
                 status.instantid_file if status.instantid_available else ""
             ),
@@ -2957,10 +3257,10 @@ class ComfyClient:
                     is_connection_error=exc.is_connection_error,
                 ) from exc
 
-            if isinstance(resp, dict) and resp.get("error"):
-                err_msg = resp["error"]
-                if isinstance(err_msg, dict):
-                    err_msg = err_msg.get("message") or str(err_msg)
+            if isinstance(resp, dict) and (resp.get("error") or resp.get("node_errors")):
+                err_msg = _parse_comfy_error(
+                    json.dumps(resp, ensure_ascii=False).encode("utf-8"), 400
+                )
                 raise ComfyError(f"Ошибка ComfyUI: {err_msg}")
 
             prompt_id = resp.get("prompt_id") if isinstance(resp, dict) else None
@@ -2975,13 +3275,74 @@ class ComfyClient:
                 "Доработка предыдущего фото..." if uploaded_base else "Запуск генерации...",
                 percent=2,
             )
-            deadline = time.monotonic() + effective_timeout
+            t_gen_start = time.monotonic()
+            deadline = t_gen_start + effective_timeout
             consecutive_poll_errors = 0
+            bridge_progress_supported: bool | None = None
+            last_bridge_key: tuple[Any, Any, Any] | None = None
 
             while time.monotonic() < deadline:
                 check_cancel()
                 if ws_listener.error_message:
                     raise ComfyError(ws_listener.error_message)
+
+                # Bulletproof HTTP progress fallback if WebSocket is unavailable or quiet (>1.8s)
+                now = time.monotonic()
+                ws_quiet = (not ws_connected) or (
+                    ws_listener.last_event_time > 0 and (now - ws_listener.last_event_time) > 1.8
+                ) or (ws_listener.last_event_time == 0 and (now - t_gen_start) > 2.2)
+
+                if ws_quiet and bridge_progress_supported is not False:
+                    try:
+                        p_status, p_raw = _http_request(
+                            f"{url}/progen/progress?prompt_id={urllib.parse.quote(str(prompt_id))}",
+                            method="GET",
+                            timeout=3.5,
+                            retries=0,
+                            cancel_event=cancel_event,
+                        )
+                        if p_status == 404:
+                            bridge_progress_supported = False
+                        elif p_status == 200 and p_raw:
+                            bridge_progress_supported = True
+                            pdata = json.loads(p_raw.decode("utf-8", errors="ignore"))
+                            if isinstance(pdata, dict) and pdata.get("found"):
+                                if pdata.get("error"):
+                                    raise ComfyError(str(pdata["error"]))
+                                b_node = pdata.get("node")
+                                b_val = int(pdata.get("value") or 0)
+                                b_max = int(pdata.get("max") or 0)
+                                b_key = (b_node, b_val, b_max)
+                                if b_key != last_bridge_key:
+                                    last_bridge_key = b_key
+                                    if b_max > 0 and b_val > 0:
+                                        info = tracker.on_progress(b_val, b_max, b_node)
+                                        if on_progress:
+                                            on_progress(info)
+                                    elif b_node is not None:
+                                        info = tracker.on_executing(str(b_node))
+                                        if on_progress:
+                                            on_progress(info)
+                    except GenerationCancelled:
+                        raise
+                    except ComfyError:
+                        raise
+                    except Exception:
+                        pass
+                elif ws_quiet and bridge_progress_supported is False and ws_listener.last_event_time == 0:
+                    # Fallback for legacy ComfyUI servers without /progen/progress when WS is blocked
+                    elapsed = now - t_gen_start
+                    est_total = 45.0 if quality == "Макс" else (24.0 if quality == "Среднее" else 12.0)
+                    est_pct = min(90, max(3, int(round((1.0 - math.exp(-elapsed / est_total)) * 92))))
+                    if on_progress:
+                        on_progress(
+                            {
+                                "stage": "Генерация на сервере...",
+                                "percent": est_pct,
+                                "eta_seconds": max(1, int(est_total - elapsed)) if elapsed < est_total else None,
+                            }
+                        )
+
                 try:
                     hist = _http_json(
                         f"{url}/history/{prompt_id}",
@@ -3023,8 +3384,8 @@ class ComfyClient:
                     if entry_status.get("completed"):
                         raise ComfyError("ComfyUI не вернул изображение")
 
-                # Poll slightly less frequently when WebSocket is pushing live updates
-                _sleep_cancelable(1.1 if ws_connected else 0.85, cancel_event)
+                # Poll faster when using HTTP progress fallback so progress bar stays smooth
+                _sleep_cancelable(1.1 if (ws_connected and not ws_quiet) else 0.75, cancel_event)
 
             if not output_meta:
                 ComfyClient.interrupt(url)
@@ -3096,8 +3457,9 @@ class ComfyClient:
         quality: str,
         ref_images: list[str],
         accent_hex: str = "#10B981",
+        backend_mode: str = "server",
     ) -> Image.Image:
-        """Render a clean local preview image when Kaggle server is offline."""
+        """Render a clean local preview image when ComfyUI backend is offline."""
         w, h = resolve_aspect_size(aspect, ref_images)
         ar, ag, ab = _hex_to_rgb(accent_hex)
 
@@ -3170,7 +3532,11 @@ class ComfyClient:
         )
         draw.text(
             (56, header_y + 72),
-            "Сервер Kaggle ComfyUI офлайн — локальный предпросмотр",
+            (
+                "Локальный ComfyUI не запущен — локальный предпросмотр"
+                if backend_mode == "local"
+                else "Сервер Kaggle ComfyUI офлайн — локальный предпросмотр"
+            ),
             fill=(140, 150, 165),
             font=font_meta,
         )

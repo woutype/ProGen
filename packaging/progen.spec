@@ -18,6 +18,7 @@ hiddenimports = [
     "vinu.config",
     "vinu.local_manager",
     "vinu.models",
+    "vinu.smart_refs",
     "vinu.storage",
     "vinu.updater",
     "vinu.version",

@@ -183,7 +183,8 @@ class UpdateManager:
                     self._asset_name = str(chosen["name"])
                     self._asset_url = str(chosen["browser_download_url"])
                     self._total_bytes = int(chosen.get("size") or 0)
-                    target_file = UPDATES_DIR / self._asset_name
+                    safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", clean_ver)
+                    target_file = UPDATES_DIR / f"{safe_ver}_{self._asset_name}"
                     if (
                         target_file.is_file()
                         and self._total_bytes > 0
@@ -230,8 +231,10 @@ class UpdateManager:
         with self._lock:
             url = self._asset_url
             name = self._asset_name
-        final_path = UPDATES_DIR / name
-        part_path = UPDATES_DIR / f"{name}.part"
+            ver = re.sub(r"[^0-9A-Za-z._-]", "_", self._latest_version or "latest")
+        versioned_name = f"{ver}_{name}"
+        final_path = UPDATES_DIR / versioned_name
+        part_path = UPDATES_DIR / f"{versioned_name}.part"
 
         try:
             offset = part_path.stat().st_size if part_path.is_file() else 0

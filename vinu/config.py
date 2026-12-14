@@ -57,6 +57,7 @@ class AppConfig:
     default_aspect: str = "3:4"
     default_quality: str = "Макс"
     local_tier: int = DEFAULT_LOCAL_TIER
+    smart_web_refs: bool = True
 
 
 def load_config() -> AppConfig:
@@ -90,6 +91,7 @@ def load_config() -> AppConfig:
             default_aspect=default_aspect,
             default_quality=default_quality,
             local_tier=local_tier,
+            smart_web_refs=bool(raw.get("smart_web_refs", True)),
         )
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         return AppConfig()

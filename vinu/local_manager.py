@@ -16,6 +16,7 @@ import zipfile
 
 from vinu.client import _build_ssl_context
 from vinu.config import AppConfig, DATA_DIR
+from vinu.version import APP_VERSION
 from vinu.models import (
     DEFAULT_LOCAL_TIER,
     MODEL_ASSETS,
@@ -219,7 +220,7 @@ def _open_stream(
             target = f"{target}?{parsed.query}"
 
         headers = {
-            "User-Agent": "ProGen/0.5",
+            "User-Agent": f"ProGen/{APP_VERSION}",
             "Accept-Encoding": "identity",
             "Connection": "close",
         }
@@ -720,8 +721,12 @@ class LocalManager:
 
         if extract_path is not None:
             extract_path.parent.mkdir(parents=True, exist_ok=True)
+            base_dir = extract_path.parent.resolve()
             with zipfile.ZipFile(part_path, "r") as zf:
-                zf.extractall(extract_path.parent)
+                for member in zf.infolist():
+                    target = (base_dir / member.filename).resolve()
+                    target.relative_to(base_dir)
+                zf.extractall(base_dir)
             nested = extract_path / extract_path.name
             if nested.is_dir():
                 for item in nested.iterdir():

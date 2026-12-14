@@ -150,10 +150,16 @@ input, textarea, .msg-bubble {
   transition: background-color 0.25s ease, color 0.22s ease;
 }
 
-#app-shell.maximized {
+#app-shell.maximized,
+#app-shell.native-frame {
   border-radius: 0;
   clip-path: none;
   border: none;
+}
+
+#app-shell.native-frame .win-controls,
+#app-shell.native-frame .win-resize-handle {
+  display: none;
 }
 
 /* Frameless Window Resize Handles */
@@ -881,7 +887,7 @@ input, textarea, .msg-bubble {
   text-align: center;
 }
 
-.msg-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.msg-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 
 .chip-action {
   background: var(--bg-btn);
@@ -889,11 +895,11 @@ input, textarea, .msg-bubble {
   box-shadow: var(--shadow-btn);
   color: var(--text-secondary);
   border-radius: 999px;
-  padding: 5px 12px;
-  font-size: 12px;
+  padding: 4.5px 10px;
+  font-size: 11.5px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   cursor: pointer;
   transition: transform var(--dur-fast) var(--ease), border-color var(--dur-fast) ease, color var(--dur-fast) ease;
 }

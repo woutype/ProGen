@@ -305,6 +305,8 @@ function updateHistorySizeUI(historySizeBytes) {
 function updateSettingsUI(config, historySizeBytes) {
   document.getElementById("results-dir-input").value = config.results_dir || "";
   document.getElementById("toggle-autosave").checked = Boolean(config.autosave);
+  const smartRefsEl = document.getElementById("toggle-smart-web-refs");
+  if (smartRefsEl) smartRefsEl.checked = config.smart_web_refs !== false;
   document.getElementById("server-url-input").value = config.server_url || "";
   const localDirInput = document.getElementById("local-dir-input");
   if (localDirInput) localDirInput.value = config.local_dir || "";
@@ -749,7 +751,7 @@ function renderChatFeed() {
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 10.7l-5.1 3.7L16.8 20 12 16.5 7.2 20l1.9-5.6L4 10.7l6.1-1.9z"/></svg>
       </div>
       <h3></h3>
-      <p class="muted-text">Прикрепи 1+ фото человека и опиши промпт внизу. Пока сервер Kaggle не подключён, работает локальный предпросмотр.</p>
+      <p class="muted-text">Опиши промпт или прикрепи 1+ фото-референсов. Имена известных людей и персонажей ProGen найдёт в интернете сам.</p>
     `;
     empty.querySelector("h3").textContent = `Чат «${chat.title}» готов к работе`;
     feed.appendChild(empty);
@@ -1073,7 +1075,7 @@ function renderChatFeed() {
       const ctrl = appState.genAbortController;
       const forceAbortTimer = setTimeout(() => {
         if (ctrl && !ctrl.signal.aborted) ctrl.abort();
-      }, 450);
+      }, 1500);
       try {
         await api("/api/generate/cancel", { method: "POST" });
       } catch {
@@ -1845,6 +1847,24 @@ function bindEvents() {
     }
   });
 
+  document.getElementById("toggle-smart-web-refs")?.addEventListener("change", async (e) => {
+    try {
+      const res = await api("/api/settings", {
+        method: "POST",
+        body: JSON.stringify({ smart_web_refs: e.target.checked }),
+      });
+      if (res.config) appState.config = res.config;
+      showToast(
+        e.target.checked
+          ? "Умный поиск людей в интернете включён"
+          : "Умный поиск людей в интернете отключён"
+      );
+    } catch (err) {
+      e.target.checked = !e.target.checked;
+      showToast(`Ошибка сохранения: ${err.message}`);
+    }
+  });
+
   document.querySelectorAll(".theme-pill").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const accent = btn.dataset.accent;
@@ -1976,6 +1996,10 @@ async function init() {
   bindEvents();
   applyResponsiveLayout();
   const snap = await api("/api/state");
+  const shellEl = document.getElementById("app-shell");
+  if (shellEl) {
+    shellEl.classList.toggle("native-frame", snap.frameless === false);
+  }
   appState.config = snap.config;
   appState.chats = snap.chats;
   appState.activeChatId = snap.chats[0]?.id;

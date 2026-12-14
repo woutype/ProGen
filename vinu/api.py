@@ -76,9 +76,9 @@ ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 TEXT_MIME_PREFIXES = ("text/", "application/javascript", "application/json", "image/svg+xml")
 _EDIT_INTENT_RE = re.compile(
     r"(^|\b)("
-    r"сделай|измени|поменяй|добавь|убери|удали|исправь|поправь|перекрась|доработай|улучши|"
-    r"теперь|здесь|тут|оставь|смени|чуть|более|менее|на этом|на фото|фон |руки|лицо|одежд|волос|"
-    r"make|change|add|remove|fix|replace|adjust|keep|instead|more|less|now|here|same|edit|refine"
+    r"измени|поменяй|добавь|убери|удали|исправь|поправь|перекрась|доработай|улучши|"
+    r"теперь|здесь|тут|оставь|смени|чуть|более|менее|на этом|на этой|"
+    r"change|add|remove|fix|replace|adjust|keep|instead|edit|refine"
     r")",
     re.IGNORECASE,
 )
@@ -131,6 +131,7 @@ class ViNuAppState:
         self.server_status = ServerStatus(online=False)
         self.lock = threading.RLock()
         self.native_callbacks: dict[str, Callable[..., Any]] = {}
+        self.frameless: bool = False
         self.gen_active: bool = False
         self.gen_chat_id: str | None = None
         self.gen_stage: str = ""
@@ -215,6 +216,7 @@ class ViNuAppState:
                 "local_status": self.local_manager.get_status(),
                 "updater": self.update_manager.get_status(),
                 "kaggle_script": KAGGLE_SCRIPT_PLACEHOLDER,
+                "frameless": self.frameless,
             }
 
 
@@ -226,13 +228,17 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
             return
 
         def _send_bytes(
-            self, status: int, content_type: str, data: bytes
+            self,
+            status: int,
+            content_type: str,
+            data: bytes,
+            cache_control: str = "no-store",
         ) -> None:
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", cache_control)
                 self.end_headers()
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
@@ -335,6 +341,7 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                         200,
                         mime or "image/png",
                         img_data,
+                        cache_control="private, max-age=3600",
                     )
                     return
                 self._send_json(404, {"error": "Image not found"})
@@ -442,13 +449,19 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                     server_url = state.active_comfy_url()
                     backend_mode = state.config.backend_mode
                     local_tier = state.config.local_tier if backend_mode == "local" else None
+                    smart_web_refs = bool(getattr(state.config, "smart_web_refs", True))
                     cached_status = state.server_status
 
                 remote_cleanup_info: dict[str, Any] | None = None
+                resolved_people: list[str] = []
 
                 def _capture_remote_files(info: dict[str, Any]) -> None:
                     nonlocal remote_cleanup_info
                     remote_cleanup_info = info
+
+                def _capture_people(names: list[str]) -> None:
+                    nonlocal resolved_people
+                    resolved_people = list(names)
 
                 try:
                     use_remote = False
@@ -483,8 +496,10 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                             on_progress=state.set_gen_progress,
                             on_preview=state.set_gen_preview,
                             on_remote_files=_capture_remote_files,
+                            on_resolved_people=_capture_people,
                             base_image_path=base_img_path,
                             local_tier=local_tier,
+                            smart_web_refs=smart_web_refs,
                         )
                         is_demo = False
                         prefix_lbl = "Доработка • " if is_edit else ""
@@ -493,8 +508,13 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                             if local_tier is not None
                             else ""
                         )
+                        refs_lbl = (
+                            f" • Авто-реф: {', '.join(resolved_people)}"
+                            if resolved_people
+                            else ""
+                        )
                         assistant_text = (
-                            f"{prefix_lbl}{tier_lbl}{aspect} • {quality} • {active_status.model_name}"
+                            f"{prefix_lbl}{tier_lbl}{aspect} • {quality} • {active_status.model_name}{refs_lbl}"
                         )
                     else:
                         state.set_gen_stage("Локальный предпросмотр...")
@@ -507,10 +527,13 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                             quality=quality,
                             ref_images=ref_images,
                             accent_hex=accent_hex,
+                            backend_mode=backend_mode,
                         )
                         is_demo = True
                         assistant_text = (
-                            "Локальный предпросмотр (сервер Kaggle не подключён)"
+                            "Локальный предпросмотр (локальный ComfyUI не запущен)"
+                            if backend_mode == "local"
+                            else "Локальный предпросмотр (сервер Kaggle не подключён)"
                         )
                 except GenerationCancelled:
                     with state.lock:
@@ -767,6 +790,8 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                 with state.lock:
                     if "autosave" in data:
                         state.config.autosave = bool(data["autosave"])
+                    if "smart_web_refs" in data:
+                        state.config.smart_web_refs = bool(data["smart_web_refs"])
                     if "accent" in data and data["accent"] in VALID_ACCENTS:
                         state.config.accent = str(data["accent"])
                     if (

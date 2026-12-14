@@ -66,6 +66,7 @@ class ViNuWindow(Gtk.Window):
     def __init__(self, url: str, state: ViNuAppState) -> None:
         super().__init__(title="ProGen")
         self.state = state
+        self.state.frameless = True
         self._closed = False
 
         icon_dir = RESOURCE_ROOT / "vinu" / "web"
@@ -113,8 +114,8 @@ class ViNuWindow(Gtk.Window):
         settings.set_enable_developer_extras(False)
         settings.set_enable_smooth_scrolling(True)
 
-        # Disable browser right-click menu for native app feel
-        self.webview.connect("context-menu", lambda *args: True)
+        # Keep native right-click menu on editable inputs/textareas, disable elsewhere
+        self.webview.connect("context-menu", self._on_context_menu)
         self.webview.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.webview.connect("button-press-event", self._on_webview_button_press)
 
@@ -171,6 +172,20 @@ class ViNuWindow(Gtk.Window):
                 )
                 return True
         return False
+
+    def _on_context_menu(
+        self,
+        _webview: Any,
+        _context_menu: Any,
+        _event: Any,
+        hit_test_result: Any,
+    ) -> bool:
+        try:
+            if hit_test_result is not None and hit_test_result.context_is_editable():
+                return False
+        except Exception:
+            pass
+        return True
 
     def _on_destroy(self, *_args: Any) -> None:
         self._closed = True
