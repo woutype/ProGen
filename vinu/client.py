@@ -73,9 +73,9 @@ QUALITY_PRESETS: dict[str, dict[str, Any]] = {
         "pag_scale": 2.0,
     },
     "Макс": {
-        "steps": 36,
+        "steps": 30,
         "cfg": 5.0,
-        "detail_steps": 22,
+        "detail_steps": 18,
         "hires": True,
         "use_face_detailer": True,
         "use_hand_detailer": True,
@@ -83,7 +83,7 @@ QUALITY_PRESETS: dict[str, dict[str, Any]] = {
         "use_instantid": True,
         "use_lightning": False,
         "detail_lora_strength": 0.58,
-        "pag_scale": 2.2,
+        "pag_scale": 2.0,
     },
 }
 
@@ -819,6 +819,7 @@ class ServerStatus:
     upscaler_file: str = ""
     pulid_file: str = DEFAULT_PULID_FILE
     pulid_available: bool = False
+    pulid_supports_mask: bool = False
     ipadapter_available: bool = False
     ipadapter_file: str = ""
     clip_vision_file: str = ""
@@ -1342,6 +1343,10 @@ _NODE_STAGE_LABELS: dict[str, str] = {
     "11": "Загрузка EVA-CLIP...",
     "12": "Анализ лица (InsightFace)...",
     "13": "Применение PuLID...",
+    "830": "Применение PuLID (персонаж 1)...",
+    "831": "Применение PuLID (персонаж 2)...",
+    "832": "Применение PuLID (персонаж 3)...",
+    "833": "Применение PuLID (персонаж 4)...",
     "14": "Загрузка IP-Adapter...",
     "15": "Загрузка CLIP Vision...",
     "16": "Применение IP-Adapter (персонаж 1)...",
@@ -1398,7 +1403,8 @@ class _WorkflowProgressTracker:
             for nid in ("1", "2", "3", "4", "8", "9", "20", "21", "22", "23", "30", "31", "32",
                         "14", "15", "16", "18", "19", "61",
                         "70", "71", "72", "73", "74", "75", "76", "77", "78", "79",
-                        "10", "11", "12", "13", "55", "56", "57", "58", "17", "45", "46", "60")
+                        "10", "11", "12", "13", "830", "831", "832", "833",
+                        "55", "56", "57", "58", "17", "45", "46", "60")
             if nid in workflow
         ]
         if prep_nodes:
@@ -1918,6 +1924,7 @@ class ComfyClient:
         node_names = {
             "ckpt": "CheckpointLoaderSimple",
             "pulid": "PulidModelLoader",
+            "apply_pulid": "ApplyPulid",
             "ipa_loader": "IPAdapterModelLoader",
             "clip_vision": "CLIPVisionLoader",
             "ipa_adv": "IPAdapterAdvanced",
@@ -1959,7 +1966,7 @@ class ComfyClient:
 
         # Self-healing retry for critical identity/checkpoint nodes if a brief Cloudflare tunnel jitter
         # dropped an individual probe (prevents partial "SDXL with pulid_available=False" zombie status!)
-        critical_keys = ("ckpt", "pulid", "ipa_loader", "clip_vision", "ipa_adv", "solid_mask", "det", "fd")
+        critical_keys = ("ckpt", "pulid", "apply_pulid", "ipa_loader", "clip_vision", "ipa_adv", "solid_mask", "det", "fd")
         missing_critical = [k for k in critical_keys if not probes.get(k)]
         if missing_critical and full_info is None:
             time.sleep(0.35)
@@ -2013,6 +2020,7 @@ class ComfyClient:
 
         pulid_available = False
         pulid_file = DEFAULT_PULID_FILE
+        pulid_supports_mask = False
         pulids = _extract_combo_choices(
             probes.get("pulid"), "PulidModelLoader", "pulid_file"
         )
@@ -2020,6 +2028,18 @@ class ComfyClient:
             pulid_available = True
             pulid_file = (
                 DEFAULT_PULID_FILE if DEFAULT_PULID_FILE in pulids else pulids[0]
+            )
+            apply_pulid_info = probes.get("apply_pulid")
+            pulid_opt = (
+                ((apply_pulid_info.get("ApplyPulid") or {}).get("input") or {}).get("optional") or {}
+                if isinstance(apply_pulid_info, dict)
+                else {}
+            )
+            solid_info_p = probes.get("solid_mask")
+            pulid_supports_mask = (
+                "attn_mask" in pulid_opt
+                and isinstance(solid_info_p, dict)
+                and "SolidMask" in solid_info_p
             )
 
         ipadapter_available = False
@@ -2235,6 +2255,7 @@ class ComfyClient:
             upscaler_file=upscaler_file,
             pulid_file=pulid_file,
             pulid_available=pulid_available,
+            pulid_supports_mask=pulid_supports_mask,
             ipadapter_available=ipadapter_available,
             ipadapter_file=ipadapter_file,
             clip_vision_file=clip_vision_file,
@@ -2329,6 +2350,7 @@ class ComfyClient:
         uploaded_refs: list[str],
         checkpoint_file: str = DEFAULT_CHECKPOINT,
         pulid_file: str = DEFAULT_PULID_FILE,
+        pulid_supports_mask: bool = False,
         seed: int | None = None,
         size: tuple[int, int] | None = None,
         vae_file: str = "",
@@ -2774,7 +2796,11 @@ class ComfyClient:
                     }
                     pos_ref = [comb_id, 0]
 
-                if allow_ipadapter and ipadapter_supports_mask:
+                use_masked_ipa = bool(allow_ipadapter and ipadapter_supports_mask)
+                use_masked_pulid = bool(allow_pulid and pulid_supports_mask)
+                used_regional_pulid = use_masked_pulid
+
+                if use_masked_ipa or use_masked_pulid:
                     workflow["70"] = {
                         "class_type": "SolidMask",
                         "inputs": {"value": 0.0, "width": width, "height": height},
@@ -2783,26 +2809,11 @@ class ComfyClient:
                         "class_type": "SolidMask",
                         "inputs": {"value": 1.0, "width": band_w, "height": height},
                     }
-                    workflow["14"] = {
-                        "class_type": "IPAdapterModelLoader",
-                        "inputs": {"ipadapter_file": ipadapter_file},
-                    }
-                    workflow["15"] = {
-                        "class_type": "CLIPVisionLoader",
-                        "inputs": {"clip_name": clip_vision_file},
-                    }
-
-                    ipa_node_ids = ("16", "18", "19", "61")
                     for i in range(n_subj):
                         comp_id = str(72 + i * 2)
                         feath_id = str(73 + i * 2)
-                        ipa_id = ipa_node_ids[i]
-                        if n_subj == 1:
-                            x_pos = 0
-                        else:
-                            x_pos = int(round((width - band_w) * (i / (n_subj - 1))))
+                        x_pos = 0 if n_subj == 1 else int(round((width - band_w) * (i / (n_subj - 1))))
                         x_pos = max(0, min(width - band_w, x_pos))
-
                         workflow[comp_id] = {
                             "class_type": "MaskComposite",
                             "inputs": {
@@ -2823,6 +2834,22 @@ class ComfyClient:
                                 "bottom": 0,
                             },
                         }
+
+                if use_masked_ipa:
+                    workflow["14"] = {
+                        "class_type": "IPAdapterModelLoader",
+                        "inputs": {"ipadapter_file": ipadapter_file},
+                    }
+                    workflow["15"] = {
+                        "class_type": "CLIPVisionLoader",
+                        "inputs": {"clip_name": clip_vision_file},
+                    }
+                    ipa_node_ids = ("16", "18", "19", "61")
+                    # Pair gently (0.46) when regional PuLID is also active so skin never fries/oversaturates
+                    ipa_w = 0.46 if use_masked_pulid else 0.68
+                    for i in range(n_subj):
+                        feath_id = str(73 + i * 2)
+                        ipa_id = ipa_node_ids[i]
                         ipa_in: dict[str, Any] = dict(ipadapter_defaults or {})
                         ipa_in.update(
                             {
@@ -2831,11 +2858,11 @@ class ComfyClient:
                                 "clip_vision": ["15", 0],
                                 "image": subject_batch_refs[i],
                                 "attn_mask": [feath_id, 0],
-                                "weight": 0.68,
+                                "weight": ipa_w,
                                 "weight_type": "ease in-out",
                                 "combine_embeds": "average",
                                 "start_at": 0.0,
-                                "end_at": 0.78,
+                                "end_at": 0.72,
                                 "embeds_scaling": "K+V",
                             }
                         )
@@ -2845,9 +2872,45 @@ class ComfyClient:
                         }
                         model_ref = [ipa_id, 0]
 
+                if use_masked_pulid:
+                    # Inject each person's 3-angle PuLID identity directly into the Base KSampler via attn_mask!
+                    # Schedule 0.0 -> 0.80 plants exact skull/facial structure while RealVisXL renders natural skin pores in 0.80 -> 1.0
+                    workflow["10"] = {
+                        "class_type": "PulidModelLoader",
+                        "inputs": {"pulid_file": pulid_file},
+                    }
+                    workflow["11"] = {
+                        "class_type": "PulidEvaClipLoader",
+                        "inputs": {},
+                    }
+                    workflow["12"] = {
+                        "class_type": "PulidInsightFaceLoader",
+                        "inputs": {"provider": insightface_provider},
+                    }
+                    for i in range(n_subj):
+                        feath_id = str(73 + i * 2)
+                        rp_id = f"83{i}"
+                        workflow[rp_id] = {
+                            "class_type": "ApplyPulid",
+                            "inputs": {
+                                "model": model_ref,
+                                "pulid": ["10", 0],
+                                "eva_clip": ["11", 0],
+                                "face_analysis": ["12", 0],
+                                "image": subject_batch_refs[i],
+                                "attn_mask": [feath_id, 0],
+                                "method": "fidelity",
+                                "weight": 0.92,
+                                "start_at": 0.0,
+                                "end_at": 0.80,
+                            },
+                        }
+                        model_ref = [rp_id, 0]
+
                 use_per_person_pulid_detailer = bool(allow_pulid and allow_face)
             else:
-                # Single person (or multiple angles of the same person): full identity stack
+                used_regional_pulid = False
+                # Single person (or multiple angles of the same person): full RealVisXL-tuned identity stack
                 single_img_ref = primary_ref if multi_person_refs else image_ref
 
                 if allow_ipadapter:
@@ -2866,12 +2929,12 @@ class ComfyClient:
                             "ipadapter": ["14", 0],
                             "clip_vision": ["15", 0],
                             "image": single_img_ref,
-                            "weight": 0.30 if allow_instantid else 0.32,
+                            "weight": 0.34 if allow_instantid else 0.38,
                             "weight_type": "ease in-out",
                             "combine_embeds": "average",
                             "start_at": 0.0,
-                            "end_at": 0.55,
-                            "embeds_scaling": "V only",
+                            "end_at": 0.65,
+                            "embeds_scaling": "K+V",
                         }
                     )
                     workflow["16"] = {
@@ -2902,9 +2965,9 @@ class ComfyClient:
                             "face_analysis": ["12", 0],
                             "image": single_img_ref,
                             "method": "fidelity",
-                            "weight": 0.82 if allow_instantid else 0.90,
-                            "start_at": 0.08,
-                            "end_at": 1.0,
+                            "weight": 0.88 if allow_instantid else 0.94,
+                            "start_at": 0.0,
+                            "end_at": 0.80,
                         },
                     }
                     model_ref = ["13", 0]
@@ -2932,9 +2995,9 @@ class ComfyClient:
                             "model": model_ref,
                             "positive": pos_ref,
                             "negative": neg_ref,
-                            "weight": 0.42 if allow_pulid else 0.75,
+                            "weight": 0.55 if allow_pulid else 0.78,
                             "start_at": 0.0,
-                            "end_at": 0.65,
+                            "end_at": 0.72,
                         }
                     )
                     workflow["58"] = {
@@ -2945,6 +3008,8 @@ class ComfyClient:
                     pos_ref = ["58", 1]
                     neg_ref = ["58", 2]
 
+        # Keep identity-patched model without PAG for Hires Fix & Detailers (eliminates 50% UNet overhead on high-res passes!)
+        pre_pag_model_ref: list[Any] = list(model_ref)
         pag_scale = float(preset.get("pag_scale", 0.0))
         if allow_pag and pag_scale > 0:
             workflow["17"] = {
@@ -3059,12 +3124,12 @@ class ComfyClient:
                 "class_type": "KSampler",
                 "inputs": {
                     "seed": used_seed + 7,
-                    "steps": 14 if is_low_vram else (16 if upscaler_file else 14),
+                    "steps": 14,
                     "cfg": 4.5,
                     "sampler_name": "dpmpp_2m_sde",
                     "scheduler": "karras",
-                    "denoise": 0.28,
-                    "model": model_ref,
+                    "denoise": 0.26,
+                    "model": pre_pag_model_ref,
                     "positive": pos_ref,
                     "negative": neg_ref,
                     "latent_image": ["36", 0],
@@ -3081,24 +3146,27 @@ class ComfyClient:
             }
             sam_ref = ["42", 0]
 
+        face_guide_px = 512 if is_low_vram else 768
+
         def _make_detailer_inputs(
             img_ref: list[Any],
             detector_id: str,
             detail_seed: int,
             denoise_val: float,
             crop_factor: float,
+            guide_px: int = face_guide_px,
         ) -> dict[str, Any]:
             fd_in: dict[str, Any] = dict(face_detailer_defaults or {})
             fd_in.update(
                 {
                     "image": img_ref,
-                    "model": model_ref,
+                    "model": pre_pag_model_ref,
                     "clip": ["1", 1],
                     "vae": vae_ref,
                     "positive": pos_ref,
                     "negative": neg_ref,
                     "bbox_detector": [detector_id, 0],
-                    "guide_size": 512,
+                    "guide_size": guide_px,
                     "guide_size_for": True,
                     "max_size": 1024,
                     "seed": detail_seed,
@@ -3173,6 +3241,14 @@ class ComfyClient:
                         "y": 0,
                     },
                 }
+                # When regional masked PuLID already sculpted each person's true head in Base+Hires,
+                # FaceDetailer acts as a native-SDXL (768px) surgical finisher (denoise=0.45, crop=2.2)
+                # for razor-sharp likeness, tattoos, eyes & skin pores with zero pasted-on seams!
+                det_pulid_w = 0.92 if used_regional_pulid else 0.98
+                det_pulid_end = 0.82 if used_regional_pulid else 0.90
+                det_denoise = 0.45 if used_regional_pulid else 0.64
+                det_crop = 2.2 if used_regional_pulid else 2.5
+                det_steps = max(detail_steps or 18, 18 if used_regional_pulid else 22)
                 workflow[pulid_id] = {
                     "class_type": "ApplyPulid",
                     "inputs": {
@@ -3182,24 +3258,22 @@ class ComfyClient:
                         "face_analysis": ["12", 0],
                         "image": subject_batch_refs[i],
                         "method": "fidelity",
-                        "weight": 1.0,
+                        "weight": det_pulid_w,
                         "start_at": 0.0,
-                        "end_at": 1.0,
+                        "end_at": det_pulid_end,
                     },
                 }
                 fd_inputs = _make_detailer_inputs(
-                    [crop_id, 0], "40", used_seed + 10 + i, 0.68, 2.6
+                    [crop_id, 0], "40", used_seed + 10 + i, det_denoise, det_crop
                 )
-                # Use full dilated face bbox (not tight inner-cheek SAM mask) so PuLID can freely reshape
-                # hairline, forehead tattoos, eyebrows, jawline, and facial proportions!
                 fd_inputs.pop("sam_model_opt", None)
                 fd_inputs["model"] = [pulid_id, 0]
                 if i < len(subject_pos_refs):
                     fd_inputs["positive"] = subject_pos_refs[i]
-                fd_inputs["steps"] = max(detail_steps or 24, 24)
+                fd_inputs["steps"] = det_steps
                 fd_inputs["bbox_threshold"] = 0.35
-                fd_inputs["bbox_dilation"] = 22
-                fd_inputs["feather"] = 20
+                fd_inputs["bbox_dilation"] = 18 if used_regional_pulid else 22
+                fd_inputs["feather"] = 16 if used_regional_pulid else 20
                 fd_inputs["drop_size"] = min_face_px
                 workflow[fd_id] = {
                     "class_type": "FaceDetailer",
@@ -3217,7 +3291,7 @@ class ComfyClient:
                 }
                 final_image_ref = [comp_id, 0]
         elif allow_face:
-            face_denoise = 0.25 if multi_person_refs else (0.42 if uploaded_refs else 0.40)
+            face_denoise = 0.25 if multi_person_refs else (0.38 if uploaded_refs else 0.38)
             workflow["40"] = {
                 "class_type": "UltralyticsDetectorProvider",
                 "inputs": {"model_name": face_detailer_model},
@@ -3225,7 +3299,7 @@ class ComfyClient:
             workflow["41"] = {
                 "class_type": "FaceDetailer",
                 "inputs": _make_detailer_inputs(
-                    final_image_ref, "40", used_seed + 1, face_denoise, 2.5
+                    final_image_ref, "40", used_seed + 1, face_denoise, 2.2
                 ),
             }
             final_image_ref = ["41", 0]
@@ -3235,11 +3309,15 @@ class ComfyClient:
                 "class_type": "UltralyticsDetectorProvider",
                 "inputs": {"model_name": hand_detailer_model},
             }
+            hd_inputs = _make_detailer_inputs(
+                final_image_ref, "50", used_seed + 2, 0.35, 2.0, guide_px=512
+            )
+            hd_inputs["steps"] = min(detail_steps or 14, 14)
+            hd_inputs["bbox_threshold"] = 0.55
+            hd_inputs["drop_size"] = 24
             workflow["51"] = {
                 "class_type": "FaceDetailer",
-                "inputs": _make_detailer_inputs(
-                    final_image_ref, "50", used_seed + 2, 0.36, 2.2
-                ),
+                "inputs": hd_inputs,
             }
             final_image_ref = ["51", 0]
 
@@ -3338,7 +3416,7 @@ class ComfyClient:
         on_server_status: Callable[[ServerStatus], None] | None = None,
         base_image_path: str | None = None,
         edit_denoise: float = 0.62,
-        poll_timeout: float = 360.0,
+        poll_timeout: float = 900.0,
         local_tier: int | None = None,
         smart_web_refs: bool = True,
     ) -> Image.Image:
@@ -3369,6 +3447,7 @@ class ComfyClient:
                 and not status.sd15_checkpoint_file
                 and (
                     not status.pulid_available
+                    or not status.pulid_supports_mask
                     or not status.face_detailer_available
                     or not status.ipadapter_available
                 )
@@ -3556,6 +3635,7 @@ class ComfyClient:
             uploaded_refs=uploaded_refs,
             checkpoint_file=status.checkpoint_file,
             pulid_file=status.pulid_file if status.pulid_available else "",
+            pulid_supports_mask=status.pulid_supports_mask,
             size=gen_size,
             vae_file=status.vae_file,
             detail_lora_file=status.detail_lora_file,
@@ -3644,24 +3724,29 @@ class ComfyClient:
             if on_prompt_id:
                 on_prompt_id(str(prompt_id))
 
-            effective_timeout = max(poll_timeout, 1200.0) if status.device_type == "cpu" else poll_timeout
+            stall_timeout = max(poll_timeout, 900.0) if status.device_type == "cpu" else max(360.0, min(poll_timeout, 600.0))
+            max_wall_timeout = max(poll_timeout * 2.5, 2400.0)
             report(
                 "Доработка предыдущего фото..." if uploaded_base else "Запуск генерации...",
                 percent=2,
             )
             t_gen_start = time.monotonic()
-            deadline = t_gen_start + effective_timeout
+            last_activity_t = t_gen_start
             consecutive_poll_errors = 0
             bridge_progress_supported: bool | None = None
             last_bridge_key: tuple[Any, Any, Any] | None = None
 
-            while time.monotonic() < deadline:
+            # Activity-aware timeout: NEVER kill an active generation that is still advancing steps!
+            while (time.monotonic() - t_gen_start) < max_wall_timeout and (time.monotonic() - last_activity_t) < stall_timeout:
                 check_cancel()
                 if ws_listener.error_message:
                     raise ComfyError(ws_listener.error_message)
 
-                # Bulletproof HTTP progress fallback if WebSocket is unavailable or quiet (>1.8s)
                 now = time.monotonic()
+                if ws_listener.last_event_time > last_activity_t:
+                    last_activity_t = ws_listener.last_event_time
+
+                # Bulletproof HTTP progress fallback if WebSocket is unavailable or quiet (>1.8s)
                 ws_quiet = (not ws_connected) or (
                     ws_listener.last_event_time > 0 and (now - ws_listener.last_event_time) > 1.8
                 ) or (ws_listener.last_event_time == 0 and (now - t_gen_start) > 2.2)
@@ -3689,6 +3774,7 @@ class ComfyClient:
                                 b_key = (b_node, b_val, b_max)
                                 if b_key != last_bridge_key:
                                     last_bridge_key = b_key
+                                    last_activity_t = now
                                     if b_max > 0 and b_val > 0:
                                         info = tracker.on_progress(b_val, b_max, b_node)
                                         if on_progress:
