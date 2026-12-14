@@ -1280,6 +1280,10 @@ _NODE_STAGE_LABELS: dict[str, str] = {
     "40": "Поиск лица (YOLO)...",
     "42": "Загрузка SAM...",
     "41": "Проработка лица (FaceDetailer)",
+    "920": "Перенос лица #1 (PuLID + FaceDetailer)",
+    "921": "Перенос лица #2 (PuLID + FaceDetailer)",
+    "922": "Перенос лица #3 (PuLID + FaceDetailer)",
+    "923": "Перенос лица #4 (PuLID + FaceDetailer)",
     "50": "Поиск рук (YOLO)...",
     "51": "Проработка рук (HandDetailer)",
     "7": "Сохранение результата...",
@@ -1330,6 +1334,12 @@ class _WorkflowProgressTracker:
         if "41" in workflow:
             fd_steps = max(1, int(workflow["41"]["inputs"].get("steps", 16)))
             phases.append(([n for n in ("40", "42", "41") if n in workflow], float(fd_steps) * 0.8))
+        for pi in range(4):
+            pid_fd = f"92{pi}"
+            if pid_fd in workflow:
+                fd_steps = max(1, int(workflow[pid_fd]["inputs"].get("steps", 18)))
+                group = [n for n in ("40", "42", f"90{pi}", f"91{pi}", pid_fd, f"93{pi}") if n in workflow]
+                phases.append((group, float(fd_steps) * 0.85))
         if "51" in workflow:
             hd_steps = max(1, int(workflow["51"]["inputs"].get("steps", 16)))
             phases.append(([n for n in ("50", "51") if n in workflow], float(hd_steps) * 0.65))
@@ -1342,7 +1352,7 @@ class _WorkflowProgressTracker:
             span = (w / total_w) * 99.0
             for idx, nid in enumerate(node_ids):
                 # For sampler/detailer nodes give the full phase span; for prep nodes split evenly
-                if nid in ("5", "37", "41", "51") or len(node_ids) == 1:
+                if nid in ("5", "37", "41", "51", "920", "921", "922", "923") or len(node_ids) == 1:
                     self._node_ranges[nid] = (cursor, cursor + span)
                 else:
                     sub = span / len(node_ids)
@@ -2215,6 +2225,7 @@ class ComfyClient:
         ipadapter_defaults: dict[str, Any] | None = None,
         ipadapter_supports_mask: bool = False,
         multi_person_refs: bool = False,
+        subject_prompts: list[str] | None = None,
         instantid_file: str = "",
         instantid_controlnet_file: str = "",
         instantid_defaults: dict[str, Any] | None = None,
@@ -2534,8 +2545,13 @@ class ComfyClient:
             }
             model_ref = ["9", 0]
 
+        # Preserve clean SDXL+LoRA model ref before IP-Adapter so per-person PuLID stays 100% pure
+        base_sdxl_model_ref: list[Any] = list(model_ref)
+        load_ids: list[str] = []
+        subject_pos_refs: list[list[Any]] = []
+        use_per_person_pulid_detailer = False
+
         if uploaded_refs:
-            load_ids: list[str] = []
             for idx, ref_name in enumerate(uploaded_refs[:4]):
                 node_id = str(20 + idx)
                 workflow[node_id] = {
@@ -2565,13 +2581,53 @@ class ComfyClient:
             )
 
             if use_regional_multi_people:
-                # N distinct people/characters (2..4): divide canvas into N overlapping feathered
-                # horizontal zones and inject each subject via masked IP-Adapter so faces never blend.
+                # N distinct people/characters (2..4):
+                # 1) Regional text conditioning (ConditioningSetAreaPercentage) locks each subject to its zone
+                # 2) Regional masked IP-Adapter transfers hair/outfit/vibe into each zone
+                # 3) Per-subject PuLID + FaceDetailer (after Hires) locks 100% pure face likeness per zone!
                 n_subj = min(len(load_ids), 4)
                 overlap_frac = 0.06 if n_subj == 2 else (0.04 if n_subj == 3 else 0.03)
-                band_w = max(64, int(round(width * ((1.0 / n_subj) + overlap_frac * 2))))
+                band_frac = min(1.0, (1.0 / n_subj) + overlap_frac * 2)
+                band_w = max(64, int(round(width * band_frac)))
                 band_w = min(width, band_w)
                 feather_px = max(24, int(round(width * (0.08 if n_subj == 2 else 0.055))))
+
+                # Regional text conditioning so subject i is ALWAYS drawn in zone i (never swapped!)
+                subj_texts = list(subject_prompts or [])
+                for i in range(n_subj):
+                    stxt = (
+                        subj_texts[i]
+                        if i < len(subj_texts) and subj_texts[i]
+                        else prompt
+                    )
+                    enc_id = f"80{i}"
+                    area_id = f"81{i}"
+                    comb_id = f"82{i}"
+                    x_frac = 0.0 if n_subj == 1 else max(0.0, min(1.0 - band_frac, (1.0 - band_frac) * (i / (n_subj - 1))))
+                    workflow[enc_id] = {
+                        "class_type": "CLIPTextEncode",
+                        "inputs": {"text": f"{stxt}, realistic photo, sharp focus", "clip": ["1", 1]},
+                    }
+                    subject_pos_refs.append([enc_id, 0])
+                    workflow[area_id] = {
+                        "class_type": "ConditioningSetAreaPercentage",
+                        "inputs": {
+                            "conditioning": [enc_id, 0],
+                            "width": round(band_frac, 3),
+                            "height": 1.0,
+                            "x": round(x_frac, 3),
+                            "y": 0.0,
+                            "strength": 1.3,
+                        },
+                    }
+                    workflow[comb_id] = {
+                        "class_type": "ConditioningCombine",
+                        "inputs": {
+                            "conditioning_1": pos_ref,
+                            "conditioning_2": [area_id, 0],
+                        },
+                    }
+                    pos_ref = [comb_id, 0]
 
                 workflow["70"] = {
                     "class_type": "SolidMask",
@@ -2629,12 +2685,12 @@ class ComfyClient:
                             "clip_vision": ["15", 0],
                             "image": [load_ids[i], 0],
                             "attn_mask": [feath_id, 0],
-                            "weight": 0.82 if n_subj == 2 else 0.78,
-                            "weight_type": "linear",
+                            "weight": 0.48,
+                            "weight_type": "ease in-out",
                             "combine_embeds": "average",
                             "start_at": 0.0,
-                            "end_at": 0.92,
-                            "embeds_scaling": "K+V",
+                            "end_at": 0.65,
+                            "embeds_scaling": "V only",
                         }
                     )
                     workflow[ipa_id] = {
@@ -2642,6 +2698,8 @@ class ComfyClient:
                         "inputs": ipa_in,
                     }
                     model_ref = [ipa_id, 0]
+
+                use_per_person_pulid_detailer = bool(allow_pulid and allow_face)
             else:
                 # Single person (or multiple angles of the same person): full identity stack
                 single_img_ref = primary_ref if multi_person_refs else image_ref
@@ -2810,12 +2868,13 @@ class ComfyClient:
         workflow["6"] = _vae_decode_node(["5", 0])
 
         final_image_ref: list[Any] = ["6", 0]
+        cur_w, cur_h = width, height
 
         if allow_hires:
             hires_factor = 1.20 if is_low_vram else 1.35
+            target_w = max(512, min(2048, int(round((width * hires_factor) / 64.0)) * 64))
+            target_h = max(512, min(2048, int(round((height * hires_factor) / 64.0)) * 64))
             if upscaler_file:
-                target_w = max(512, min(2048, int(round((width * hires_factor) / 64.0)) * 64))
-                target_h = max(512, min(2048, int(round((height * hires_factor) / 64.0)) * 64))
                 workflow["33"] = {
                     "class_type": "UpscaleModelLoader",
                     "inputs": {"model_name": upscaler_file},
@@ -2839,13 +2898,16 @@ class ComfyClient:
                 }
             else:
                 workflow["35"] = {
-                    "class_type": "ImageScaleBy",
+                    "class_type": "ImageScale",
                     "inputs": {
                         "image": final_image_ref,
                         "upscale_method": "lanczos",
-                        "scale_by": hires_factor,
+                        "width": target_w,
+                        "height": target_h,
+                        "crop": "disabled",
                     },
                 }
+            cur_w, cur_h = target_w, target_h
             workflow["36"] = _vae_encode_node(["35", 0], force_tiled=is_low_vram or is_mid_vram)
             workflow["37"] = {
                 "class_type": "KSampler",
@@ -2920,7 +2982,84 @@ class ComfyClient:
                 fd_in["sam_model_opt"] = sam_ref
             return fd_in
 
-        if allow_face:
+        if use_per_person_pulid_detailer and len(load_ids) >= 2:
+            # Per-person PuLID + FaceDetailer + SAM:
+            # Crop each subject's horizontal zone, repaint ONLY that person's face with 100% pure
+            # PuLID identity (weight=0.95, denoise=0.58) and paste seamlessly back!
+            workflow["40"] = {
+                "class_type": "UltralyticsDetectorProvider",
+                "inputs": {"model_name": face_detailer_model},
+            }
+            workflow["10"] = {
+                "class_type": "PulidModelLoader",
+                "inputs": {"pulid_file": pulid_file},
+            }
+            workflow["11"] = {
+                "class_type": "PulidEvaClipLoader",
+                "inputs": {},
+            }
+            workflow["12"] = {
+                "class_type": "PulidInsightFaceLoader",
+                "inputs": {"provider": insightface_provider},
+            }
+            n_subj = min(len(load_ids), 4)
+            for i in range(n_subj):
+                zx = int(round(cur_w * i / n_subj))
+                zx2 = int(round(cur_w * (i + 1) / n_subj))
+                zw = max(64, zx2 - zx)
+
+                crop_id = f"90{i}"
+                pulid_id = f"91{i}"
+                fd_id = f"92{i}"
+                comp_id = f"93{i}"
+
+                workflow[crop_id] = {
+                    "class_type": "ImageCrop",
+                    "inputs": {
+                        "image": final_image_ref,
+                        "width": zw,
+                        "height": cur_h,
+                        "x": zx,
+                        "y": 0,
+                    },
+                }
+                workflow[pulid_id] = {
+                    "class_type": "ApplyPulid",
+                    "inputs": {
+                        "model": base_sdxl_model_ref,
+                        "pulid": ["10", 0],
+                        "eva_clip": ["11", 0],
+                        "face_analysis": ["12", 0],
+                        "image": [load_ids[i], 0],
+                        "method": "fidelity",
+                        "weight": 0.95,
+                        "start_at": 0.0,
+                        "end_at": 1.0,
+                    },
+                }
+                fd_inputs = _make_detailer_inputs(
+                    [crop_id, 0], "40", used_seed + 10 + i, 0.58, 2.4
+                )
+                fd_inputs["model"] = [pulid_id, 0]
+                if i < len(subject_pos_refs):
+                    fd_inputs["positive"] = subject_pos_refs[i]
+                fd_inputs["steps"] = max(detail_steps or 18, 18)
+                workflow[fd_id] = {
+                    "class_type": "FaceDetailer",
+                    "inputs": fd_inputs,
+                }
+                workflow[comp_id] = {
+                    "class_type": "ImageCompositeMasked",
+                    "inputs": {
+                        "destination": final_image_ref,
+                        "source": [fd_id, 0],
+                        "x": zx,
+                        "y": 0,
+                        "resize_source": False,
+                    },
+                }
+                final_image_ref = [comp_id, 0]
+        elif allow_face:
             face_denoise = 0.25 if multi_person_refs else (0.30 if uploaded_refs else 0.40)
             workflow["40"] = {
                 "class_type": "UltralyticsDetectorProvider",
@@ -3068,6 +3207,7 @@ class ComfyClient:
 
         valid_refs = [p for p in ref_images if p and Path(p).is_file()]
         auto_people_names: list[str] = []
+        auto_people_descs: list[str] = []
         auto_ref_paths: list[str] = []
         multi_person_refs = False
         prompt_for_translation = prompt
@@ -3095,6 +3235,12 @@ class ComfyClient:
                     if person.ref_image_path and Path(person.ref_image_path).is_file():
                         auto_ref_paths.append(person.ref_image_path)
                         auto_people_names.append(person.canonical_en)
+                        desc = (
+                            f"{person.canonical_en}, {person.description_en}"
+                            if person.description_en
+                            else person.canonical_en
+                        )
+                        auto_people_descs.append(desc)
                 if auto_people_names and on_resolved_people:
                     on_resolved_people(auto_people_names)
             except GenerationCancelled:
@@ -3108,11 +3254,14 @@ class ComfyClient:
         if valid_refs and auto_ref_paths:
             # Mixed mode: user's attached photo + auto-found people/characters
             effective_refs = (valid_refs[:1] + auto_ref_paths)[:4]
+            subject_prompts = (["portrait of a person"] + auto_people_descs)[:4]
             multi_person_refs = len(effective_refs) >= 2
         elif valid_refs:
             effective_refs = valid_refs
+            subject_prompts = []
         else:
             effective_refs = auto_ref_paths[:4]
+            subject_prompts = auto_people_descs[:4]
             multi_person_refs = len(effective_refs) >= 2
         uploaded_refs: list[str] = []
         if effective_refs:
@@ -3202,6 +3351,7 @@ class ComfyClient:
             ipadapter_defaults=status.ipadapter_defaults,
             ipadapter_supports_mask=status.ipadapter_supports_mask,
             multi_person_refs=multi_person_refs,
+            subject_prompts=subject_prompts,
             instantid_file=(
                 status.instantid_file if status.instantid_available else ""
             ),

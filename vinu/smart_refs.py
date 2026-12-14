@@ -24,7 +24,7 @@ from vinu.version import APP_VERSION
 AUTO_REFS_DIR = DATA_DIR / "auto_refs"
 _CACHE_TTL_SECONDS = 14 * 24 * 3600  # 14 days
 _MAX_CACHED_REFS = 80
-_CACHE_SCHEMA_VERSION = 2
+_CACHE_SCHEMA_VERSION = 3
 
 # Standard Russian ЙЦУКЕН <-> English QWERTY keyboard maps
 _RU_CHARS = "йцукенгшщзхъфывапролджэячсмитьбюЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ"
@@ -631,6 +631,130 @@ def _wiki_pageimage_url(
     return None
 
 
+def _search_duckduckgo_portrait_urls(
+    query: str,
+    cancel_event: threading.Event | None = None,
+    limit: int = 6,
+    is_human: bool = True,
+) -> list[str]:
+    """Search DuckDuckGo Images (vqd -> i.js) for clean frontal portraits."""
+    q_str = f"{query} face portrait close up" if is_human else f"{query} character portrait"
+    ua = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
+    try:
+        qs_tok = urllib.parse.urlencode({"q": q_str, "iax": "images", "ia": "images"})
+        status, raw = _http_get_bytes(
+            f"https://duckduckgo.com/?{qs_tok}",
+            timeout=5.5,
+            headers={"User-Agent": ua, "Accept": "text/html"},
+            cancel_event=cancel_event,
+        )
+        if status != 200 or not raw:
+            return []
+        html = raw.decode("utf-8", errors="ignore")
+        m = re.search(r"vqd=[\"']?([0-9-]+)[\"']?", html) or re.search(
+            r'vqd":"([0-9-]+)"', html
+        )
+        if not m:
+            return []
+        vqd = m.group(1)
+
+        qs_img = urllib.parse.urlencode(
+            {
+                "l": "us-en",
+                "o": "json",
+                "q": q_str,
+                "vqd": vqd,
+                "f": ",,,type:photo," if is_human else ",,,,",
+                "p": "1",
+            }
+        )
+        st2, raw2 = _http_get_bytes(
+            f"https://duckduckgo.com/i.js?{qs_img}",
+            timeout=6.0,
+            headers={
+                "User-Agent": ua,
+                "Accept": "application/json",
+                "Referer": "https://duckduckgo.com/",
+            },
+            cancel_event=cancel_event,
+        )
+        if st2 != 200 or not raw2:
+            return []
+        data = json.loads(raw2.decode("utf-8", errors="ignore"))
+        urls: list[str] = []
+        seen: set[str] = set()
+        for item in data.get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            u = str(item.get("image") or item.get("thumbnail") or "").strip()
+            if not u.startswith("http") or u in seen:
+                continue
+            low = u.lower()
+            if any(bad in low for bad in (".svg", ".gif", "logo", "icon", "placeholder")):
+                continue
+            seen.add(u)
+            urls.append(u)
+            if len(urls) >= limit:
+                break
+        return urls
+    except Exception:
+        return []
+
+
+def _search_wikimedia_commons_urls(
+    query: str,
+    cancel_event: threading.Event | None = None,
+    limit: int = 5,
+) -> list[str]:
+    """Search Wikimedia Commons File namespace for additional verified portrait photos."""
+    qs = urllib.parse.urlencode(
+        {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": f"{query} filetype:bitmap",
+            "gsrnamespace": 6,
+            "gsrlimit": max(limit * 2, 10),
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime",
+            "iiurlwidth": 900,
+            "format": "json",
+        }
+    )
+    try:
+        data = _http_get_json(
+            f"https://commons.wikimedia.org/w/api.php?{qs}",
+            timeout=5.5,
+            cancel_event=cancel_event,
+        )
+        pages = (data.get("query") or {}).get("pages") or {}
+        urls: list[str] = []
+        if isinstance(pages, dict):
+            for page in pages.values():
+                if not isinstance(page, dict):
+                    continue
+                title = str(page.get("title") or "").lower()
+                if any(bad in title for bad in ("logo", "signature", "autograph", "concert", "stage", "guitar")):
+                    continue
+                infos = page.get("imageinfo") or []
+                if not infos or not isinstance(infos[0], dict):
+                    continue
+                info = infos[0]
+                mime = str(info.get("mime") or "").lower()
+                if not mime.startswith(("image/jpeg", "image/png", "image/webp")):
+                    continue
+                u = str(info.get("thumburl") or info.get("url") or "").strip()
+                if u.startswith("http") and u not in urls:
+                    urls.append(u)
+                    if len(urls) >= limit:
+                        break
+        return urls
+    except Exception:
+        return []
+
+
 def _search_bing_portrait_urls(
     query: str,
     cancel_event: threading.Event | None = None,
@@ -639,57 +763,60 @@ def _search_bing_portrait_urls(
 ) -> list[str]:
     """Search Bing Images for clean frontal headshots (humans) or official character portraits."""
     if is_human:
-        q_str = f'"{query}" close up face portrait'
+        q_str = f"{query} face portrait close up"
         qft = "+filterui:face-face+filterui:photo-photo"
     else:
-        q_str = f'"{query}" character portrait close up'
+        q_str = f"{query} character portrait"
         qft = "+filterui:imagesize-medium"
-    qs = urllib.parse.urlencode(
-        {
-            "q": q_str,
-            "first": 1,
-            "count": max(limit * 2, 12),
-            "qft": qft,
-        }
-    )
-    try:
-        status, raw = _http_get_bytes(
-            f"https://www.bing.com/images/async?{qs}",
-            timeout=6.0,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                ),
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-            },
-            cancel_event=cancel_event,
-        )
-        if status != 200 or not raw:
-            return []
-        html_text = raw.decode("utf-8", errors="ignore")
-        # Bing embeds direct image URLs in murl&quot;:&quot;https://...&quot;
-        raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_text)
-        urls: list[str] = []
-        seen: set[str] = set()
-        for u in raw_urls:
-            clean = urllib.parse.unquote(u)
-            if clean in seen:
+    qs = urllib.parse.urlencode({"q": q_str, "qft": qft, "first": 1, "count": max(limit * 2, 12)})
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+    }
+    for endpoint in (
+        f"https://www.bing.com/images/async?{qs}",
+        f"https://www.bing.com/images/search?{qs}",
+    ):
+        try:
+            status, raw = _http_get_bytes(
+                endpoint,
+                timeout=6.0,
+                headers=headers,
+                cancel_event=cancel_event,
+            )
+            if status != 200 or not raw:
                 continue
-            low = clean.lower()
-            if any(
-                bad in low
-                for bad in (".svg", ".gif", "logo", "icon", "placeholder", "concert", "stage")
-            ):
-                continue
-            seen.add(clean)
-            urls.append(clean)
-            if len(urls) >= limit:
-                break
-        return urls
-    except Exception:
-        return []
+            html_text = raw.decode("utf-8", errors="ignore")
+            raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_text)
+            if not raw_urls:
+                raw_urls = re.findall(r'"murl"\s*:\s*"(https?://[^"]+)"', html_text)
+            if not raw_urls:
+                raw_urls = re.findall(r'turl&quot;:&quot;(https?://[^&]+?)&quot;', html_text)
+            urls: list[str] = []
+            seen: set[str] = set()
+            for u in raw_urls:
+                clean = urllib.parse.unquote(u.replace("\\u002f", "/").replace("\\/", "/"))
+                if clean in seen or not clean.startswith("http"):
+                    continue
+                low = clean.lower()
+                if any(
+                    bad in low
+                    for bad in (".svg", ".gif", "logo", "icon", "placeholder", "concert", "stage")
+                ):
+                    continue
+                seen.add(clean)
+                urls.append(clean)
+                if len(urls) >= limit:
+                    break
+            if urls:
+                return urls
+        except Exception:
+            continue
+    return []
 
 
 def _portrait_face_metrics(rgb_img: Image.Image) -> tuple[float, float, float, float]:
@@ -847,30 +974,47 @@ def _fetch_best_portrait(
 
     is_human = bool(entity.get("is_human", True))
     candidate_urls: list[tuple[str, str]] = []  # (source, url)
+    seen_urls: set[str] = set()
 
-    # Source A: Bing frontal close-up face search (humans) or character portrait search
-    bing_urls = _search_bing_portrait_urls(
-        canonical_en, cancel_event=cancel_event, limit=5, is_human=is_human
-    )
-    for u in bing_urls:
-        candidate_urls.append(("web_face", u))
+    def _add_cand(src: str, u: str) -> None:
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            candidate_urls.append((src, u))
 
-    # Source B: Wikimedia Commons P18 (kept as candidate, scored fairly against frontal headshots)
+    # Query Bing, DuckDuckGo, and Wikimedia Commons in parallel for fast, reliable portrait discovery
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        f_bing = ex.submit(
+            _search_bing_portrait_urls, canonical_en, cancel_event, 5, is_human
+        )
+        f_ddg = ex.submit(
+            _search_duckduckgo_portrait_urls, canonical_en, cancel_event, 5, is_human
+        )
+        f_wmc = ex.submit(_search_wikimedia_commons_urls, canonical_en, cancel_event, 4)
+
+        for u in (f_bing.result() or []):
+            _add_cand("web_face", u)
+        for u in (f_ddg.result() or []):
+            _add_cand("web_face", u)
+        for u in (f_wmc.result() or []):
+            _add_cand("wikimedia_search", u)
+
+    # Wikidata P18 as additional fallback candidate
     p18 = entity.get("p18_filename") or ""
     if p18 and not p18.lower().endswith((".svg", ".gif", ".ogv", ".webm", ".pdf")):
         encoded = urllib.parse.quote(p18.replace(" ", "_"))
-        candidate_urls.append(
-            ("wikimedia", f"https://commons.wikimedia.org/wiki/Special:FilePath/{encoded}?width=900")
+        _add_cand(
+            "wikimedia",
+            f"https://commons.wikimedia.org/wiki/Special:FilePath/{encoded}?width=900",
         )
 
-    # Source C: Wikipedia pageimages fallback if still sparse
+    # Wikipedia pageimages fallback if still sparse
     if len(candidate_urls) < 2:
         for wlang, key in (("en", "enwiki"), ("ru", "ruwiki")):
             title = entity.get(key) or ""
             if title:
                 url = _wiki_pageimage_url(wlang, title, cancel_event=cancel_event)
                 if url:
-                    candidate_urls.append((f"{wlang}wiki", url))
+                    _add_cand(f"{wlang}wiki", url)
                     break
 
     if not candidate_urls:
@@ -880,11 +1024,11 @@ def _fetch_best_portrait(
     best_img: Image.Image | None = None
     best_source = "web_face"
 
-    for source, url in candidate_urls[:6]:
+    for source, url in candidate_urls[:10]:
         if cancel_event and cancel_event.is_set():
             return None
         try:
-            status, raw = _http_get_bytes(url, timeout=6.5, cancel_event=cancel_event)
+            status, raw = _http_get_bytes(url, timeout=6.0, cancel_event=cancel_event)
             if status != 200 or not raw:
                 continue
             analyzed = _analyze_and_prepare_reference(raw, is_human=is_human)
@@ -897,8 +1041,8 @@ def _fetch_best_portrait(
                 best_score = score
                 best_img = rgb_img
                 best_source = source
-            # Stop early only when a Bing frontal headshot scores exceptionally high
-            if source == "web_face" and score >= 7.8:
+            # Stop early only when a frontal headshot scores exceptionally high
+            if source == "web_face" and score >= 8.0:
                 break
         except Exception:
             continue
