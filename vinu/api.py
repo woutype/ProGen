@@ -444,6 +444,12 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                     local_tier = state.config.local_tier if backend_mode == "local" else None
                     cached_status = state.server_status
 
+                remote_cleanup_info: dict[str, Any] | None = None
+
+                def _capture_remote_files(info: dict[str, Any]) -> None:
+                    nonlocal remote_cleanup_info
+                    remote_cleanup_info = info
+
                 try:
                     use_remote = False
                     active_status = cached_status
@@ -476,6 +482,7 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                             on_prompt_id=state.set_gen_prompt_id,
                             on_progress=state.set_gen_progress,
                             on_preview=state.set_gen_preview,
+                            on_remote_files=_capture_remote_files,
                             base_image_path=base_img_path,
                             local_tier=local_tier,
                         )
@@ -629,6 +636,15 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                         "history_size_bytes": state.chat_manager.get_history_size_bytes(),
                         "server_status": asdict(state.server_status),
                     }
+
+                # Image is now safely persisted on local PC -> delete generated & ref files from remote server
+                if remote_cleanup_info:
+                    threading.Thread(
+                        target=ComfyClient.cleanup_server_files,
+                        kwargs=remote_cleanup_info,
+                        daemon=True,
+                    ).start()
+
                 self._send_json(200, result)
                 return
 

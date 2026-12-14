@@ -174,12 +174,13 @@ FONT_CANDIDATES_BOLD = (
 )
 
 KAGGLE_SCRIPT_PLACEHOLDER = r'''# ==============================================================================
-# ProGen Ultra 19GB — Максимальное качество в пределах 19 ГБ на Kaggle GPU
-# Стек (~17.6 GB в /kaggle/working, жёсткий лимит <= 19.0 GB):
+# ProGen Ultra 19GB — Максимальное качество на Kaggle GPU и Google Colab
+# Стек (~17.6 GB, жёсткий лимит <= 19.0 GB на Kaggle):
 #   RealVisXL V5.0 + VAE FP16-Fix + Add-Detail LoRA + Lightning LoRA
 #   + PuLID + InstantID (Adapter + ControlNet) + IP-Adapter Plus + CLIP-ViT-H
 #   + 4x NMKD-Siax Upscaler + Face & Hand Detailer + SAM ViT-B + cloudflared
-# Вставь в одну ячейку Kaggle Notebook (Accelerator: GPU T4 x2 / P100, Internet: On)
+#   + Автоудаление сгенерированных фото и референсов с сервера после сохранения на ПК
+# Вставь в одну ячейку Kaggle (GPU T4 x2 / P100, Internet: On) или Google Colab (GPU T4)
 # ==============================================================================
 import concurrent.futures
 import os
@@ -187,10 +188,13 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
-WORKDIR = "/kaggle/working/ComfyUI"
+IS_KAGGLE = os.path.exists("/kaggle/working")
+WORKDIR = "/kaggle/working/ComfyUI" if IS_KAGGLE else "/content/ComfyUI"
+BUDGET_ROOT = "/kaggle/working" if IS_KAGGLE else "/content"
 CACHE_ROOT = "/tmp/vinu_cache"
 OUTPUT_DIR = "/tmp/vinu_comfy_output"
 TEMP_DIR = "/tmp/vinu_comfy_temp"
@@ -368,8 +372,8 @@ def download_one(item):
     if os.path.isfile(dst) and os.path.getsize(dst) > 1_000_000:
         print(f"[OK] {label} уже на диске")
         return True
-    used = dir_size_gb("/kaggle/working")
-    if used + approx_gb > MAX_BUDGET_GB:
+    used = dir_size_gb(BUDGET_ROOT)
+    if IS_KAGGLE and used + approx_gb > MAX_BUDGET_GB:
         print(f"[SKIP] {label} ({approx_gb:.2f} GB): превысит лимит {MAX_BUDGET_GB:.1f} GB (занято {used:.2f} GB)")
         return False
     print(f"[DL] {label} (~{approx_gb:.2f} GB)...")
@@ -410,8 +414,86 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
 for item in large_models:
     download_one(item)
 
-used_gb = dir_size_gb("/kaggle/working")
-print(f"\n>>> Итого занято в /kaggle/working: {used_gb:.2f} GB / {MAX_BUDGET_GB:.1f} GB")
+used_gb = dir_size_gb(BUDGET_ROOT)
+print(f"\n>>> Итого занято в {BUDGET_ROOT}: {used_gb:.2f} GB" + (f" / {MAX_BUDGET_GB:.1f} GB" if IS_KAGGLE else ""))
+
+# 2.5. Встроенный модуль автоудаления сгенерированных фото и референсов с сервера (POST /progen/cleanup)
+cleanup_node_dir = f"{WORKDIR}/custom_nodes/progen_ephemeral_cleanup"
+os.makedirs(cleanup_node_dir, exist_ok=True)
+with open(f"{cleanup_node_dir}/__init__.py", "w", encoding="utf-8") as _cf:
+    _cf.write(
+        """from pathlib import Path
+from aiohttp import web
+import folder_paths
+from server import PromptServer
+
+NODE_CLASS_MAPPINGS = {}
+NODE_DISPLAY_NAME_MAPPINGS = {}
+
+def _safe_unlink(base_dir: str, rel_path: str) -> bool:
+    if not rel_path:
+        return False
+    try:
+        base = Path(base_dir).resolve()
+        target = (base / rel_path).resolve()
+        target.relative_to(base)
+        if target.is_file():
+            target.unlink()
+            return True
+    except Exception:
+        pass
+    return False
+
+@PromptServer.instance.routes.post("/progen/cleanup")
+async def progen_cleanup(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    removed = 0
+    if isinstance(data, dict):
+        for item in data.get("output_files") or []:
+            if not isinstance(item, dict):
+                continue
+            fname = str(item.get("filename") or "")
+            sub = str(item.get("subfolder") or "")
+            ftype = str(item.get("type") or "temp")
+            rel = f"{sub}/{fname}" if sub else fname
+            if ftype == "temp":
+                base = folder_paths.get_temp_directory()
+            elif ftype == "input":
+                base = folder_paths.get_input_directory()
+            else:
+                base = folder_paths.get_output_directory()
+            if _safe_unlink(base, rel):
+                removed += 1
+        inp_dir = folder_paths.get_input_directory()
+        for rel in data.get("input_files") or []:
+            if _safe_unlink(inp_dir, str(rel)):
+                removed += 1
+    return web.json_response({"ok": True, "removed": removed})
+"""
+    )
+
+# Фоновая страховка: удаляем забытые временные файлы старше 5 минут (если клиент оборвался)
+def _bg_ephemeral_sweeper():
+    watch_dirs = (OUTPUT_DIR, TEMP_DIR, f"{WORKDIR}/input")
+    while True:
+        time.sleep(60)
+        cutoff = time.time() - 300
+        for d in watch_dirs:
+            if not os.path.isdir(d):
+                continue
+            for root, _, files in os.walk(d):
+                for fn in files:
+                    fp = os.path.join(root, fn)
+                    try:
+                        if os.path.getmtime(fp) < cutoff:
+                            os.unlink(fp)
+                    except OSError:
+                        pass
+
+threading.Thread(target=_bg_ephemeral_sweeper, daemon=True).start()
 
 # 3. Установка cloudflared (в /usr/local/bin — не тратит /kaggle/working)
 if not os.path.exists("/usr/local/bin/cloudflared"):
@@ -2126,7 +2208,7 @@ class ComfyClient:
                 }
                 out_ref = ["35", 0]
 
-            wf["7"] = {"class_type": "SaveImage", "inputs": {"filename_prefix": "ProGen", "images": out_ref}}
+            wf["7"] = {"class_type": "PreviewImage", "inputs": {"images": out_ref}}
             return wf
 
         # --- ENGINE 2: Lightweight SD 1.5 (Tier 1 ~2.5 GB — works on ANY PC / CPU / 2-4 GB VRAM) ---
@@ -2186,7 +2268,7 @@ class ComfyClient:
                 },
             }
             wf15["6"] = _make_vae_decode(["5", 0], v15_ref)
-            wf15["7"] = {"class_type": "SaveImage", "inputs": {"filename_prefix": "ProGen", "images": ["6", 0]}}
+            wf15["7"] = {"class_type": "PreviewImage", "inputs": {"images": ["6", 0]}}
             return wf15
 
         # --- ENGINE 3: SDXL Photorealism & Identity Stack (Tiers 2..5 & Kaggle 19 GB) ---
@@ -2639,8 +2721,8 @@ class ComfyClient:
             final_image_ref = ["51", 0]
 
         workflow["7"] = {
-            "class_type": "SaveImage",
-            "inputs": {"filename_prefix": "ProGen", "images": final_image_ref},
+            "class_type": "PreviewImage",
+            "inputs": {"images": final_image_ref},
         }
         return workflow
 
@@ -2678,6 +2760,44 @@ class ComfyClient:
             return ok
 
     @staticmethod
+    def cleanup_server_files(
+        base_url: str,
+        prompt_id: str | None = None,
+        output_files: list[dict[str, str]] | None = None,
+        input_files: list[str] | None = None,
+        timeout: float = 5.0,
+    ) -> None:
+        """Delete generated images, uploaded refs, and prompt history from remote ComfyUI server."""
+        url = _normalize_url(base_url)
+        if not url:
+            return
+        if output_files or input_files:
+            try:
+                _http_json(
+                    f"{url}/progen/cleanup",
+                    method="POST",
+                    payload={
+                        "output_files": list(output_files or []),
+                        "input_files": list(input_files or []),
+                    },
+                    timeout=timeout,
+                    retries=0,
+                )
+            except Exception:
+                pass
+        if prompt_id:
+            try:
+                _http_json(
+                    f"{url}/history",
+                    method="POST",
+                    payload={"delete": [str(prompt_id)]},
+                    timeout=timeout,
+                    retries=0,
+                )
+            except Exception:
+                pass
+
+    @staticmethod
     def generate(
         base_url: str,
         prompt: str,
@@ -2690,6 +2810,7 @@ class ComfyClient:
         on_prompt_id: Callable[[str], None] | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_preview: Callable[[bytes, str], None] | None = None,
+        on_remote_files: Callable[[dict[str, Any]], None] | None = None,
         base_image_path: str | None = None,
         edit_denoise: float = 0.62,
         poll_timeout: float = 360.0,
@@ -2814,6 +2935,12 @@ class ComfyClient:
         )
         ws_connected = ws_listener.start()
 
+        prompt_id: str | None = None
+        output_meta: dict[str, str] | None = None
+        all_uploaded_inputs: list[str] = list(uploaded_refs) + (
+            [uploaded_base] if uploaded_base else []
+        )
+        succeeded = False
         try:
             try:
                 resp = _http_json(
@@ -2849,7 +2976,6 @@ class ComfyClient:
                 percent=2,
             )
             deadline = time.monotonic() + effective_timeout
-            output_meta: dict[str, str] | None = None
             consecutive_poll_errors = 0
 
             while time.monotonic() < deadline:
@@ -2903,41 +3029,65 @@ class ComfyClient:
             if not output_meta:
                 ComfyClient.interrupt(url)
                 raise ComfyError("Превышено время ожидания генерации")
+
+            check_cancel()
+            report("Скачивание результата...", percent=99)
+            qs = urllib.parse.urlencode(output_meta)
+            view_url = f"{url}/view?{qs}"
+            try:
+                status_code, img_bytes = _http_request(
+                    view_url,
+                    method="GET",
+                    timeout=35.0,
+                    retries=3,
+                    cancel_event=cancel_event,
+                )
+            except ComfyError as exc:
+                raise ComfyError(
+                    f"Не удалось скачать результат: {exc}",
+                    is_connection_error=exc.is_connection_error,
+                ) from exc
+
+            if status_code >= 400 or not img_bytes:
+                raise ComfyError(
+                    f"Не удалось скачать результат (HTTP {status_code})",
+                    is_connection_error=(status_code >= 502),
+                )
+
+            try:
+                with Image.open(BytesIO(img_bytes)) as opened:
+                    result_img = opened.convert("RGB")
+            except (UnidentifiedImageError, OSError, ValueError) as exc:
+                raise ComfyError(
+                    f"Сервер вернул повреждённое изображение: {exc}",
+                    is_connection_error=True,
+                ) from exc
+
+            succeeded = True
+            if on_remote_files:
+                on_remote_files(
+                    {
+                        "base_url": url,
+                        "prompt_id": str(prompt_id) if prompt_id else None,
+                        "output_files": [output_meta] if output_meta else [],
+                        "input_files": all_uploaded_inputs,
+                    }
+                )
+            return result_img
         finally:
             ws_listener.stop()
-
-        check_cancel()
-        report("Скачивание результата...", percent=99)
-        qs = urllib.parse.urlencode(output_meta)
-        view_url = f"{url}/view?{qs}"
-        try:
-            status_code, img_bytes = _http_request(
-                view_url,
-                method="GET",
-                timeout=35.0,
-                retries=3,
-                cancel_event=cancel_event,
-            )
-        except ComfyError as exc:
-            raise ComfyError(
-                f"Не удалось скачать результат: {exc}",
-                is_connection_error=exc.is_connection_error,
-            ) from exc
-
-        if status_code >= 400 or not img_bytes:
-            raise ComfyError(
-                f"Не удалось скачать результат (HTTP {status_code})",
-                is_connection_error=(status_code >= 502),
-            )
-
-        try:
-            with Image.open(BytesIO(img_bytes)) as opened:
-                return opened.convert("RGB")
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise ComfyError(
-                f"Сервер вернул повреждённое изображение: {exc}",
-                is_connection_error=True,
-            ) from exc
+            if not succeeded and (all_uploaded_inputs or output_meta or prompt_id):
+                # On cancel or error, immediately purge temporary/uploaded files from server
+                threading.Thread(
+                    target=ComfyClient.cleanup_server_files,
+                    kwargs={
+                        "base_url": url,
+                        "prompt_id": str(prompt_id) if prompt_id else None,
+                        "output_files": [output_meta] if output_meta else [],
+                        "input_files": all_uploaded_inputs,
+                    },
+                    daemon=True,
+                ).start()
 
     @staticmethod
     def generate_demo_image(
