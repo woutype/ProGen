@@ -483,6 +483,12 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                             use_remote = active_status.online
 
                     if use_remote:
+                        def _update_active_status(new_st: ServerStatus) -> None:
+                            nonlocal active_status
+                            active_status = new_st
+                            with state.lock:
+                                state.server_status = new_st
+
                         pil_img = ComfyClient.generate(
                             base_url=server_url,
                             prompt=ctx_prompt,
@@ -497,6 +503,7 @@ def _make_handler(state: ViNuAppState) -> type[BaseHTTPRequestHandler]:
                             on_preview=state.set_gen_preview,
                             on_remote_files=_capture_remote_files,
                             on_resolved_people=_capture_people,
+                            on_server_status=_update_active_status,
                             base_image_path=base_img_path,
                             local_tier=local_tier,
                             smart_web_refs=smart_web_refs,

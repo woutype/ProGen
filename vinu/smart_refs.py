@@ -25,14 +25,25 @@ from vinu.version import APP_VERSION
 AUTO_REFS_DIR = DATA_DIR / "auto_refs"
 _CACHE_TTL_SECONDS = 14 * 24 * 3600  # 14 days
 _MAX_CACHED_REFS = 150
-_CACHE_SCHEMA_VERSION = 4
+_CACHE_SCHEMA_VERSION = 7
 _REFS_PER_PERSON = 3
 
 _WATERMARK_DOMAINS = (
     "alamy.com", "shutterstock.com", "istockphoto.com", "depositphotos.com",
     "123rf.com", "dreamstime.com", "gettyimages.", "vecteezy.com", "freepik.com",
     "stock.adobe.com", "pond5.com", "bigstockphoto.com", "agefotostock.com",
+    "stablediffusionweb.com", "lexica.art", "civitai.com", "openart.ai",
+    "seaart.ai", "tensor.art", "craiyon.com", "prompthero.com",
+    "wbbasket.ru", "wildberries.ru", "ozon.ru", "ozone.ru", "aliexpress.", "avito.ru",
 )
+
+_PROGEN_WIKI_UA = f"ProGen/{APP_VERSION} (https://github.com/woutype/ProGen; reference lookup)"
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+_BING_LOCK = threading.Lock()
 
 # Standard Russian ЙЦУКЕН <-> English QWERTY keyboard maps
 _RU_CHARS = "йцукенгшщзхъфывапролджэячсмитьбюЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ"
@@ -183,6 +194,7 @@ class ResolvedPerson:
     description_en: str
     ref_image_path: str
     ref_image_paths: list[str] = field(default_factory=list)
+    role_noun: str = "person"
     source: str = "wikimedia"
 
 
@@ -378,26 +390,31 @@ def extract_candidate_phrases(prompt: str) -> list[tuple[str, str]]:
 
 def _http_get_bytes(
     url: str,
-    timeout: float = 7.0,
+    timeout: float = 5.5,
     headers: dict[str, str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[int, bytes]:
-    """Perform a lightweight HTTPS GET using ProGen's shared pooled client."""
+    """Perform a fast HTTPS GET without slow multi-retry curl fallbacks."""
     from vinu.client import _http_request
 
+    is_wiki = any(d in url.lower() for d in ("wikipedia.org", "wikidata.org", "wikimedia.org"))
     req_headers = {
-        "User-Agent": f"ProGen/{APP_VERSION} (https://github.com/woutype/ProGen; reference lookup)",
+        "User-Agent": _PROGEN_WIKI_UA if is_wiki else _BROWSER_UA,
         "Accept": "*/*",
     }
     if headers:
         req_headers.update(headers)
+    # Wikimedia strictly requires a compliant bot User-Agent (blocks spoofed browser UAs with 429)
+    if is_wiki:
+        req_headers["User-Agent"] = _PROGEN_WIKI_UA
     return _http_request(
         url,
         method="GET",
         headers=req_headers,
         timeout=timeout,
-        retries=1,
+        retries=0,
         cancel_event=cancel_event,
+        allow_curl_fallback=False,
     )
 
 
@@ -572,6 +589,21 @@ def _search_wikidata_person(
         ru_label = str((labels.get("ru") or {}).get("value") or "").strip()
         canonical_en = en_label or ru_label or phrase
 
+        # Extract P21 (sex or gender) for neutral scene role anchors that prevent celebrity CLIP bleeding
+        role_noun = "person" if is_human else "character"
+        if is_human:
+            for cl in (claims.get("P21") or []):
+                try:
+                    gid = cl["mainsnak"]["datavalue"]["value"]["id"]
+                    if gid in ("Q6581097", "Q2449503"):
+                        role_noun = "man"
+                        break
+                    if gid in ("Q6581072", "Q1052281"):
+                        role_noun = "woman"
+                        break
+                except (KeyError, TypeError):
+                    continue
+
         # Extract P18 (Wikimedia Commons image filename)
         p18_filename = ""
         p18_claims = claims.get("P18") or []
@@ -598,6 +630,7 @@ def _search_wikidata_person(
             "ru_label": ru_label,
             "description_en": desc_en,
             "is_human": is_human,
+            "role_noun": role_noun,
             "p18_filename": p18_filename,
             "enwiki": enwiki,
             "ruwiki": ruwiki,
@@ -643,6 +676,7 @@ def _wiki_pageimage_url(
 _BAD_TITLE_WORDS = (
     " x ", " feat", " ft.", " vs ", "type beat", "ableton", "fl studio",
     "collage", "meme", "мем", "коллаж", "обложка", "cover", "wallpaper",
+    "sunglasses", "очках", "концерт", "concert", "live ",
 )
 
 
@@ -686,77 +720,84 @@ def _is_clean_image_url(url: str) -> bool:
     return True
 
 
-def _search_duckduckgo_portrait_urls(
+def _search_yandex_portrait_urls(
     query: str,
-    name_tokens: list[str],
     cancel_event: threading.Event | None = None,
-    limit: int = 8,
+    limit: int = 10,
     is_human: bool = True,
 ) -> list[str]:
-    """Search DuckDuckGo Images (vqd -> i.js) with strict name-relevance & watermark filtering."""
-    q_str = f"{query} portrait face" if is_human else f"{query} character portrait"
-    ua = (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    """Search Yandex Images with native neural face filter (type=face) for crisp unobstructed portraits."""
+    queries = (
+        (f"{query} лицо крупный план без очков", f"{query} портрет крупный план")
+        if is_human
+        else (f"{query} персонаж портрет крупный план",)
     )
+    urls: list[str] = []
+    seen: set[str] = set()
+    for q_str in queries:
+        params: dict[str, str] = {"text": q_str}
+        if is_human:
+            params["type"] = "face"
+        qs = urllib.parse.urlencode(params)
+        try:
+            status, raw = _http_get_bytes(
+                f"https://yandex.ru/images/search?{qs}",
+                timeout=5.5,
+                headers={
+                    "User-Agent": _BROWSER_UA,
+                    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                },
+                cancel_event=cancel_event,
+            )
+            if status != 200 or not raw:
+                continue
+            txt = html_lib.unescape(raw.decode("utf-8", errors="ignore"))
+            raw_urls = re.findall(r'"img_href"\s*:\s*"(https?://[^"\\]+)"', txt)
+            for u in raw_urls:
+                clean = u.strip()
+                if not _is_clean_image_url(clean) or clean in seen:
+                    continue
+                seen.add(clean)
+                urls.append(clean)
+                if len(urls) >= limit:
+                    return urls
+        except Exception:
+            continue
+        if len(urls) >= 6:
+            break
+    return urls
+
+
+def _search_tvmaze_portrait_urls(
+    canonical_en: str,
+    cancel_event: threading.Event | None = None,
+) -> list[str]:
+    """Query official public TVMaze People API for verified actor/celebrity portraits."""
+    qs = urllib.parse.urlencode({"q": canonical_en})
     try:
-        qs_tok = urllib.parse.urlencode({"q": q_str, "iax": "images", "ia": "images"})
         status, raw = _http_get_bytes(
-            f"https://duckduckgo.com/?{qs_tok}",
-            timeout=5.5,
-            headers={"User-Agent": ua, "Accept": "text/html"},
+            f"https://api.tvmaze.com/search/people?{qs}",
+            timeout=4.5,
+            headers={"Accept": "application/json"},
             cancel_event=cancel_event,
         )
         if status != 200 or not raw:
             return []
-        html = raw.decode("utf-8", errors="ignore")
-        m = re.search(r"vqd=[\"']?([0-9-]+)[\"']?", html) or re.search(
-            r'vqd":"([0-9-]+)"', html
-        )
-        if not m:
+        arr = json.loads(raw.decode("utf-8", errors="ignore"))
+        if not isinstance(arr, list):
             return []
-        vqd = m.group(1)
-
-        qs_img = urllib.parse.urlencode(
-            {
-                "l": "wt-wt",
-                "o": "json",
-                "q": q_str,
-                "vqd": vqd,
-                "f": ",,,type:photo," if is_human else ",,,,",
-                "p": "1",
-            }
-        )
-        st2, raw2 = _http_get_bytes(
-            f"https://duckduckgo.com/i.js?{qs_img}",
-            timeout=6.0,
-            headers={
-                "User-Agent": ua,
-                "Accept": "application/json",
-                "Referer": "https://duckduckgo.com/",
-            },
-            cancel_event=cancel_event,
-        )
-        if st2 != 200 or not raw2:
-            return []
-        data = json.loads(raw2.decode("utf-8", errors="ignore"))
         urls: list[str] = []
-        seen: set[str] = set()
-        for item in data.get("results") or []:
-            if not isinstance(item, dict):
+        target_low = canonical_en.lower()
+        for entry in arr[:3]:
+            person = (entry.get("person") or {}) if isinstance(entry, dict) else {}
+            pname = str(person.get("name") or "").strip().lower()
+            if pname != target_low:
                 continue
-            u = str(item.get("image") or "").strip()
-            title = str(item.get("title") or "")
-            page_url = str(item.get("url") or "")
-            if not _is_clean_image_url(u) or u in seen:
-                continue
-            # Strictly require the target person's name in title or URL (blocks random stock photos!)
-            if not _matches_entity_name(f"{title} {page_url} {u}", name_tokens):
-                continue
-            seen.add(u)
-            urls.append(u)
-            if len(urls) >= limit:
-                break
+            img_obj = person.get("image") or {}
+            if isinstance(img_obj, dict):
+                orig = str(img_obj.get("original") or img_obj.get("medium") or "").strip()
+                if orig.startswith("http"):
+                    urls.append(orig)
         return urls
     except Exception:
         return []
@@ -823,94 +864,123 @@ def _search_bing_portrait_urls(
     cancel_event: threading.Event | None = None,
     limit: int = 8,
     is_human: bool = True,
-) -> list[str]:
-    """Search Bing Images and parse per-card JSON metadata with strict name-relevance check."""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-    }
+) -> list[tuple[str, str]]:
+    """Search Bing Images and return (murl, fallback_turl) pairs with strict name-relevance check."""
+    headers = {"User-Agent": _BROWSER_UA}
     if is_human:
         queries = (
-            (f"{query} headshot portrait photo", "+filterui:face-face+filterui:photo-photo"),
-            (f"{query} portrait photo", "+filterui:photo-photo"),
+            (f"{query} portrait", ""),
+            (f"{query} photo", ""),
         )
     else:
-        queries = ((f"{query} character portrait", "+filterui:imagesize-medium"),)
+        queries = ((f"{query} character portrait", ""),)
 
-    urls: list[str] = []
+    pairs: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for q_str, qft in queries:
-        qs = urllib.parse.urlencode({"q": q_str, "qft": qft, "first": 1, "count": max(limit * 2, 16)})
-        try:
-            status, raw = _http_get_bytes(
-                f"https://www.bing.com/images/async?{qs}",
-                timeout=6.0,
-                headers=headers,
-                cancel_event=cancel_event,
-            )
-            if status != 200 or not raw:
+    with _BING_LOCK:
+        for q_str, qft in queries:
+            params: dict[str, Any] = {"q": q_str, "form": "HDRSC2", "first": 1}
+            if qft:
+                params["qft"] = qft
+            qs = urllib.parse.urlencode(params)
+            try:
+                status, raw = _http_get_bytes(
+                    f"https://www.bing.com/images/search?{qs}",
+                    timeout=6.5,
+                    headers=headers,
+                    cancel_event=cancel_event,
+                )
+                if status != 200 or not raw:
+                    continue
+                html_text = raw.decode("utf-8", errors="ignore")
+                card_blobs = re.findall(r"\{&quot;[^{}]*?&quot;murl&quot;:[^{}]*?\}", html_text)
+                for blob in card_blobs:
+                    try:
+                        card = json.loads(html_lib.unescape(blob))
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(card, dict):
+                        continue
+                    u = str(card.get("murl") or "").strip()
+                    turl = str(card.get("turl") or "").strip()
+                    title = str(card.get("t") or "")
+                    purl = str(card.get("purl") or "")
+                    if not _is_clean_image_url(u) or u in seen:
+                        continue
+                    if not _is_clean_card_title(title):
+                        continue
+                    if not _matches_entity_name(f"{title} {purl} {u}", name_tokens):
+                        continue
+                    seen.add(u)
+                    pairs.append((u, turl))
+                    if len(pairs) >= limit:
+                        break
+                if len(pairs) >= 3:
+                    break
+            except Exception:
                 continue
-            html_text = raw.decode("utf-8", errors="ignore")
-            # Bing encodes each card's JSON as {&quot;...&quot;,&quot;murl&quot;:&quot;...&quot;,...}
-            card_blobs = re.findall(r"\{&quot;[^{}]*?&quot;murl&quot;:[^{}]*?\}", html_text)
-            for blob in card_blobs:
-                try:
-                    card = json.loads(html_lib.unescape(blob))
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(card, dict):
-                    continue
-                u = str(card.get("murl") or "").strip()
-                title = str(card.get("t") or "")
-                purl = str(card.get("purl") or "")
-                if not _is_clean_image_url(u) or u in seen:
-                    continue
-                if not _is_clean_card_title(title):
-                    continue
-                if not _matches_entity_name(f"{title} {purl} {u}", name_tokens):
-                    continue
-                seen.add(u)
-                urls.append(u)
-                if len(urls) >= limit:
-                    return urls
-        except Exception:
-            continue
-    return urls
+        time.sleep(0.12)
+    return pairs
 
 
-def _portrait_face_metrics(rgb_img: Image.Image) -> tuple[float, float, float, float]:
-    """Compute (skin_ratio, symmetry, dark_bg_ratio, dark_eye_ratio) on a 96x96 thumbnail."""
+def _portrait_face_metrics(rgb_img: Image.Image) -> tuple[float, float, float, float, float, float]:
+    """Compute (skin_ratio, symmetry, dark_bg_ratio, visor_sunglass_score, lr_skin_balance, bottom_skin) on 96x96."""
     small = rgb_img.resize((96, 96), Image.Resampling.BILINEAR)
     ycbcr = small.convert("YCbCr")
     all_px = list(ycbcr.getdata())
-    dark_bg_ratio = sum(1 for y, _, _ in all_px if y < 22) / max(len(all_px), 1)
+    dark_bg_ratio = sum(1 for y, _, _ in all_px if y < 20) / max(len(all_px), 1)
+
+    def _is_skin(p: tuple[int, int, int]) -> bool:
+        y, cb, cr = p
+        return y > 48 and 77 <= cb <= 127 and 133 <= cr <= 173
 
     # Upper-center face oval region
     crop = ycbcr.crop((22, 10, 74, 66))
     pixels = list(crop.getdata())
-    skin = sum(
-        1 for y, cb, cr in pixels if y > 45 and 77 <= cb <= 127 and 133 <= cr <= 173
-    )
-    skin_ratio = skin / max(len(pixels), 1)
+    skin_ratio = sum(1 for p in pixels if _is_skin(p)) / max(len(pixels), 1)
 
-    # Horizontal symmetry of luminance in upper-center face box (high for frontal, low for profile)
-    gray_crop = small.convert("L").crop((22, 12, 74, 64))
+    # Bottom torso strip (close-up clothed portraits have low bottom_skin; shirtless concert shots have high)
+    bot_px = list(ycbcr.crop((18, 76, 78, 95)).getdata())
+    bottom_skin = sum(1 for p in bot_px if _is_skin(p)) / max(len(bot_px), 1)
+
+    # Left-vs-right skin balance (frontal faces have balanced L/R skin; side profiles & mic-occluded faces do not)
+    left_box = list(ycbcr.crop((24, 14, 48, 62)).getdata())
+    right_box = list(ycbcr.crop((48, 14, 72, 62)).getdata())
+    l_skin = sum(1 for p in left_box if _is_skin(p)) / max(len(left_box), 1)
+    r_skin = sum(1 for p in right_box if _is_skin(p)) / max(len(right_box), 1)
+    lr_skin_balance = min(l_skin, r_skin) / max(l_skin, r_skin, 0.01)
+
+    # Horizontal symmetry of luminance in upper-center face box
+    gray_small = small.convert("L")
+    gray_crop = gray_small.crop((22, 12, 74, 64))
     flipped = ImageOps.mirror(gray_crop)
     g1 = list(gray_crop.getdata())
     g2 = list(flipped.getdata())
     mean_diff = sum(abs(a - b) for a, b in zip(g1, g2)) / max(len(g1), 1)
     symmetry = max(0.0, 1.0 - (mean_diff / 80.0))
 
-    # Eye-band darkness check (penalizes dark sunglasses covering the eyes)
-    eye_band = small.convert("L").crop((26, 22, 70, 38))
-    eye_px = list(eye_band.getdata())
-    dark_eye_ratio = sum(1 for v in eye_px if v < 36) / max(len(eye_px), 1)
+    # Sliding horizontal eye-band scan (y=16..42) to catch BOTH dark sunglasses/visors AND tinted/colored glasses
+    forehead = list(ycbcr.crop((30, 8, 66, 18)).getdata())
+    forehead_skin = sum(1 for p in forehead if _is_skin(p)) / max(len(forehead), 1)
+    lower_face = list(ycbcr.crop((30, 42, 66, 64)).getdata())
+    lower_skin = sum(1 for p in lower_face if _is_skin(p)) / max(len(lower_face), 1)
+    max_dark_band = 0.0
+    max_tinted_band = 0.0
+    for y0 in range(16, 42, 3):
+        strip_ycbcr = list(ycbcr.crop((26, y0, 70, y0 + 8)).getdata())
+        strip_dark = sum(1 for y, _, _ in strip_ycbcr if y < 56) / max(len(strip_ycbcr), 1)
+        strip_skin = sum(1 for p in strip_ycbcr if _is_skin(p)) / max(len(strip_ycbcr), 1)
+        if strip_skin < 0.24 and strip_dark > max_dark_band:
+            max_dark_band = strip_dark
+        if lower_skin >= 0.24 and forehead_skin >= 0.18 and strip_skin < 0.16:
+            # Non-skin colored/tinted glasses band sandwiched between skin forehead and skin cheeks
+            tinted = min(1.0, (lower_skin - strip_skin) * 1.85)
+            if tinted > max_tinted_band:
+                max_tinted_band = tinted
+    dark_visor = max_dark_band * (1.40 if lower_skin >= 0.20 else 0.85)
+    visor_score = max(dark_visor, max_tinted_band)
 
-    return skin_ratio, symmetry, dark_bg_ratio, dark_eye_ratio
+    return skin_ratio, symmetry, dark_bg_ratio, visor_score, lr_skin_balance, bottom_skin
 
 
 def _analyze_and_prepare_reference(
@@ -954,40 +1024,63 @@ def _analyze_and_prepare_reference(
     if edge_mean < 2.5:
         return None
 
-    skin, symmetry, dark_bg, dark_eye = _portrait_face_metrics(rgb)
+    skin, symmetry, dark_bg, visor_score, lr_balance, bottom_skin = _portrait_face_metrics(rgb)
     # Score components:
     # 1. Resolution (capped at 1024px)
     res_score = min(1.0, min(w, h) / 640.0) * 1.8
     # 2. Portrait/square aspect preference (ideal ~0.75..1.05)
     aspect_score = max(0.0, 1.4 - abs(ratio - 0.85) * 1.3)
-    # 3. Skin-tone presence (only for real humans; fictional/non-human characters like Shrek/Pikachu skip this)
+    # 3. Skin-tone, symmetry & obstruction checks (humans vs non-human fictional characters)
     if is_human:
-        if 0.10 <= skin <= 0.68:
+        if 0.12 <= skin <= 0.68:
             skin_score = 2.6 - abs(skin - 0.34) * 2.5
         else:
-            skin_score = 0.1
-        # 4. Frontal face symmetry bonus (front-facing headshots have sym >= 0.68; profiles < 0.52)
-        sym_score = max(0.0, (symmetry - 0.50) * 8.0)
-        profile_penalty = max(0.0, (0.55 - symmetry) * 12.0)
-        sunglass_penalty = max(0.0, (dark_eye - 0.25) * 5.0)
+            skin_score = -1.2
+        sym_score = max(0.0, (symmetry - 0.50) * 8.0) + (lr_balance * 1.8)
+        profile_penalty = max(0.0, (0.55 - symmetry) * 12.0) + max(0.0, (0.60 - lr_balance) * 7.5)
+        sunglass_penalty = max(0.0, (visor_score - 0.32) * 10.5)
+        torso_penalty = max(0.0, (bottom_skin - 0.28) * 5.0)
     else:
         skin_score = 1.8
         sym_score = symmetry * 1.6
         profile_penalty = 0.0
         sunglass_penalty = 0.0
-    # 5. Sharpness bonus
+        torso_penalty = 0.0
+    # 4. Sharpness bonus
     sharp_score = min(1.2, edge_mean / 22.0)
-    # 6. Penalty for dark live-concert shots
-    concert_penalty = max(0.0, (dark_bg - 0.16) * 6.0)
+    # 5. Penalty only for pitch-black concert voids (allow clean dark studio portraits)
+    concert_penalty = max(0.0, (dark_bg - 0.42) * 4.0)
 
     total_score = (
         res_score + aspect_score + skin_score + sym_score + sharp_score
-        - profile_penalty - concert_penalty - sunglass_penalty
+        - profile_penalty - concert_penalty - sunglass_penalty - torso_penalty
     )
 
-    # Resize cleanly so max dimension <= 1024px for fast ComfyUI upload
-    if max(w, h) > 1024:
-        rgb.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    # Normalize portrait to a skin-centered 768x768 square so ComfyUI ImageBatch & CLIP-ViT-H
+    # always frame the complete face (even in low-framed selfies) and never mismatch batch sizes.
+    side = min(w, h)
+    if h > w:
+        nav = rgb.resize((48, 64), Image.Resampling.BILINEAR).convert("YCbCr")
+        nav_px = list(nav.getdata())
+        wy_sum = 0.0
+        w_tot = 0.0
+        for idx_p, (yv, cbv, crv) in enumerate(nav_px):
+            if is_human and yv > 48 and 77 <= cbv <= 127 and 133 <= crv <= 173:
+                row_y = (idx_p // 48) / 63.0
+                # Weight upper-middle face skin higher than torso skin
+                wt = 1.4 if row_y < 0.78 else 0.4
+                wy_sum += row_y * wt
+                w_tot += wt
+        cy_frac = (wy_sum / w_tot) if w_tot >= 12.0 else 0.38
+        ideal_center_y = int(round(max(0.28, min(0.76, cy_frac - 0.03)) * h))
+        y_off = max(0, min(h - side, ideal_center_y - (side // 2)))
+        rgb = rgb.crop((0, y_off, side, y_off + side))
+    elif w > h:
+        x_off = (w - side) // 2
+        rgb = rgb.crop((x_off, 0, x_off + side, side))
+    target_px = min(768, side)
+    if rgb.size != (target_px, target_px):
+        rgb = rgb.resize((target_px, target_px), Image.Resampling.LANCZOS)
     return total_score, rgb
 
 
@@ -1051,34 +1144,31 @@ def _fetch_best_portraits(
                 name_tokens.append(tok)
 
     is_human = bool(entity.get("is_human", True))
-    candidate_urls: list[tuple[str, str]] = []  # (source, url)
+    candidate_urls: list[tuple[str, str, str]] = []  # (source, url, fallback_url)
     seen_urls: set[str] = set()
 
-    def _add_cand(src: str, u: str) -> None:
+    def _add_cand(src: str, u: str, fb: str = "") -> None:
         if u and u not in seen_urls:
             seen_urls.add(u)
-            candidate_urls.append((src, u))
+            candidate_urls.append((src, u, fb))
 
-    # Query Bing (EN + RU if available), DuckDuckGo, and Wikimedia Commons in parallel
+    # Query Yandex Images (type=face), TVMaze, Bing, and Wikimedia Commons in parallel
+    ya_query = ru_label if (ru_label and re.search(r"[А-Яа-яЁё]", ru_label)) else canonical_en
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [
-            ex.submit(_search_bing_portrait_urls, canonical_en, name_tokens, cancel_event, 6, is_human),
-            ex.submit(_search_duckduckgo_portrait_urls, canonical_en, name_tokens, cancel_event, 6, is_human),
-            ex.submit(_search_wikimedia_commons_urls, canonical_en, name_tokens, cancel_event, 5),
-        ]
-        if ru_label and ru_label.lower() != canonical_en.lower():
-            futs.append(
-                ex.submit(_search_bing_portrait_urls, ru_label, name_tokens, cancel_event, 5, is_human)
-            )
+        f_yandex = ex.submit(_search_yandex_portrait_urls, ya_query, cancel_event, 9, is_human)
+        f_tvmaze = ex.submit(_search_tvmaze_portrait_urls, canonical_en, cancel_event) if is_human else None
+        f_bing_en = ex.submit(_search_bing_portrait_urls, canonical_en, name_tokens, cancel_event, 6, is_human)
+        f_wmc = ex.submit(_search_wikimedia_commons_urls, canonical_en, name_tokens, cancel_event, 5)
 
-        for idx_f, fut in enumerate(futs):
-            try:
-                found = fut.result() or []
-            except Exception:
-                found = []
-            src_tag = "wikimedia_search" if idx_f == 2 else "web_face"
-            for u in found:
-                _add_cand(src_tag, u)
+        for u in (f_yandex.result() or []):
+            _add_cand("web_face", u)
+        if f_tvmaze is not None:
+            for u in (f_tvmaze.result() or []):
+                _add_cand("web_face", u)
+        for murl, turl in (f_bing_en.result() or []):
+            _add_cand("web_face", murl, turl)
+        for u in (f_wmc.result() or []):
+            _add_cand("wikimedia_search", u)
 
     # Wikidata P18 as additional verified fallback candidate
     p18 = entity.get("p18_filename") or ""
@@ -1102,28 +1192,39 @@ def _fetch_best_portraits(
     if not candidate_urls:
         return None
 
-    # Download and score up to 12 candidates in parallel, keeping top max_refs distinct images
-    def _dl_and_score(item: tuple[str, str]) -> tuple[float, str, Image.Image] | None:
-        source, url = item
+    # Download (with browser User-Agent + Bing CDN turl fallback!) and score up to 14 candidates in parallel
+    dl_headers = {"User-Agent": _BROWSER_UA}
+
+    def _dl_and_score(item: tuple[str, str, str]) -> tuple[float, str, Image.Image] | None:
+        source, url, fallback_url = item
         if cancel_event and cancel_event.is_set():
             return None
-        try:
-            status, raw = _http_get_bytes(url, timeout=6.0, cancel_event=cancel_event)
-            if status != 200 or not raw:
-                return None
-            analyzed = _analyze_and_prepare_reference(raw, is_human=is_human)
-            if not analyzed:
-                return None
-            score, rgb_img = analyzed
-            if source == "web_face":
-                score += 1.0
-            return score, source, rgb_img
-        except Exception:
+        raw = b""
+        for try_url in (url, fallback_url):
+            if not try_url:
+                continue
+            try:
+                status, data_bytes = _http_get_bytes(
+                    try_url, timeout=5.5, headers=dl_headers, cancel_event=cancel_event
+                )
+                if status == 200 and data_bytes and len(data_bytes) >= 4000:
+                    raw = data_bytes
+                    break
+            except Exception:
+                continue
+        if not raw:
             return None
+        analyzed = _analyze_and_prepare_reference(raw, is_human=is_human)
+        if not analyzed:
+            return None
+        score, rgb_img = analyzed
+        if source == "web_face":
+            score += 1.4
+        return score, source, rgb_img
 
     scored: list[tuple[float, str, Image.Image]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        for res in ex.map(_dl_and_score, candidate_urls[:12]):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        for res in ex.map(_dl_and_score, candidate_urls[:14]):
             if res is not None:
                 scored.append(res)
 
@@ -1265,6 +1366,7 @@ def resolve_prompt_people(
                     canonical_en=ent["canonical_en"],
                     description_en=ent["description_en"],
                     ref_image_path="",
+                    role_noun=str(ent.get("role_noun") or "person"),
                     source="wikidata",
                 )
             )
@@ -1294,6 +1396,7 @@ def resolve_prompt_people(
                     description_en=ent["description_en"],
                     ref_image_path=ref_paths[0] if ref_paths else "",
                     ref_image_paths=ref_paths,
+                    role_noun=str(ent.get("role_noun") or "person"),
                     source=src,
                 )
             )

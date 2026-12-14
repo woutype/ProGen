@@ -149,8 +149,8 @@ def _enhance_prompt_for_sdxl(prompt: str, *, multi_subject: bool = False) -> str
     is_stylized = bool(_STYLE_HINTS_RE.search(cleaned))
     if multi_subject:
         comp_cue = (
-            "medium wide shot, well-composed balanced framing, all people completely visible inside the frame "
-            "with comfortable margins, clear unobstructed faces, natural interaction"
+            "medium wide group shot, well-composed balanced framing, every person completely visible inside the frame "
+            "from head to waist with comfortable margins, clear unobstructed faces, natural interaction"
         )
     else:
         comp_cue = (
@@ -162,6 +162,79 @@ def _enhance_prompt_for_sdxl(prompt: str, *, multi_subject: bool = False) -> str
         f"{cleaned}, {comp_cue}, realistic candid photograph, natural lighting, "
         "sharp focus on faces, detailed skin texture, 50mm lens"
     )
+
+
+def _rewrite_cameraman_in_frame_ru(text: str) -> str:
+    """Keep a subject described as 'фоткает/фотографирует' visibly inside the frame holding a camera."""
+    out = re.sub(
+        r"\b(?:его|её|ее|их)\s+(?:фоткает|фотографирует|снимает(?:\s+на\s+(?:камеру|телефон|фотоаппарат))?)\b",
+        "стоит рядом в кадре с фотоаппаратом в руках",
+        text,
+        flags=re.IGNORECASE,
+    )
+    out = re.sub(
+        r"\b(?:фоткает|фотографирует|снимает\s+на\s+(?:камеру|телефон|фотоаппарат))(?:\s+(?:его|её|ее|их))?\b",
+        "стоит рядом в кадре с фотоаппаратом в руках",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
+def _build_multiperson_global_prompt(
+    translated_prompt: str,
+    subject_names: list[str],
+    subject_roles: list[str],
+) -> str:
+    """Build a global scene prompt that places all N subjects visibly in frame WITHOUT celebrity CLIP token bleeding."""
+    scene = re.sub(
+        r"\b(?:is\s+|are\s+)?(?:taking\s+a\s+(?:photo|picture|shot)|photographing)(?:\s+of\s+(?:him|her|them))?\b",
+        "standing visible in frame holding a camera",
+        translated_prompt,
+        flags=re.IGNORECASE,
+    )
+    n = min(len(subject_names), 4)
+    if n < 2:
+        return scene
+    roles = [subject_roles[i] if i < len(subject_roles) and subject_roles[i] else "person" for i in range(n)]
+    if n == 2:
+        anchors = [f"the {roles[0]} on the left", f"the {roles[1]} on the right"]
+        header = f"Two distinct people clearly visible side by side inside the camera frame: {anchors[0]} and {anchors[1]}."
+    elif n == 3:
+        anchors = [
+            f"the {roles[0]} on the left",
+            f"the {roles[1]} in the center",
+            f"the {roles[2]} on the right",
+        ]
+        header = (
+            f"Three distinct people all clearly visible inside the camera frame from left to right: "
+            f"{anchors[0]}, {anchors[1]}, and {anchors[2]}."
+        )
+    else:
+        anchors = [
+            f"the first {roles[0]} on the far left",
+            f"the second {roles[1]} on the center-left",
+            f"the third {roles[2]} on the center-right",
+            f"the fourth {roles[3]} on the far right",
+        ][:n]
+        header = (
+            "Four distinct people all clearly visible inside the camera frame side by side from left to right: "
+            + ", ".join(anchors)
+            + "."
+        )
+
+    # Replace canonical celebrity names (and distinctive surname tokens) in global prompt so famous CLIP
+    # tokens (e.g. "Vladimir Putin") never bleed onto other people's bodies/faces across the canvas.
+    for idx in range(n):
+        cname = subject_names[idx].strip()
+        if not cname or cname.startswith("the person"):
+            continue
+        scene = re.sub(re.escape(cname), anchors[idx], scene, flags=re.IGNORECASE)
+        for part in re.findall(r"[A-Za-z]{5,}", cname):
+            if part.lower() not in ("person", "photo", "woman", "character"):
+                scene = re.sub(rf"\b{re.escape(part)}\b", anchors[idx], scene, flags=re.IGNORECASE)
+
+    return f"{header} {scene}"
 
 ACCENT_HEX_MAP: dict[str, str] = {
     "emerald": "#10B981",
@@ -938,6 +1011,7 @@ def _http_request(
     timeout: float = 12.0,
     retries: int = 3,
     cancel_event: threading.Event | None = None,
+    allow_curl_fallback: bool = True,
     _redirect_depth: int = 0,
 ) -> tuple[int, bytes]:
     """Perform an HTTP/HTTPS request with keep-alive pooling, TLS profile rotation, and retries."""
@@ -1017,6 +1091,7 @@ def _http_request(
                         timeout=timeout,
                         retries=retries,
                         cancel_event=cancel_event,
+                        allow_curl_fallback=allow_curl_fallback,
                         _redirect_depth=_redirect_depth + 1,
                     )
 
@@ -1061,7 +1136,7 @@ def _http_request(
         if attempt < retries:
             _sleep_cancelable(min(0.35 * (attempt + 1), 1.5), cancel_event)
 
-    if last_exc is not None and scheme == "https" and shutil.which("curl"):
+    if allow_curl_fallback and last_exc is not None and scheme == "https" and shutil.which("curl"):
         return _curl_request(url, method, body, req_headers, timeout)
 
     if last_status is not None:
@@ -1824,48 +1899,78 @@ class ComfyClient:
             else:
                 gpu_name = f"{raw_name} ({int(round(vram_gb))} GB)" if vram_gb > 0 else raw_name
 
-        # Fetch /queue and all /object_info/* capabilities in parallel (5x faster over cloudflared)
-        def _fetch_opt(path: str) -> Any:
-            try:
-                return _http_json(f"{url}{path}", timeout=timeout, retries=1)
-            except Exception:
-                return None
+        # Reuse the single pooled keep-alive TLS socket instead of opening 6 parallel TLS
+        # connections (which triggers SSL EOF / rate-limiting on trycloudflare.com + DPI!).
+        queue_size = 0
+        try:
+            q_data = _http_json(f"{url}/queue", timeout=timeout, retries=1)
+            if isinstance(q_data, dict):
+                running = q_data.get("queue_running", [])
+                pending = q_data.get("queue_pending", [])
+                queue_size = (len(running) if isinstance(running, list) else 0) + (
+                    len(pending) if isinstance(pending, list) else 0
+                )
+        except Exception:
+            queue_size = 0
 
-        probe_paths = {
-            "queue": "/queue",
-            "ckpt": "/object_info/CheckpointLoaderSimple",
-            "pulid": "/object_info/PulidModelLoader",
-            "ipa_loader": "/object_info/IPAdapterModelLoader",
-            "clip_vision": "/object_info/CLIPVisionLoader",
-            "ipa_adv": "/object_info/IPAdapterAdvanced",
-            "det": "/object_info/UltralyticsDetectorProvider",
-            "fd": "/object_info/FaceDetailer",
-            "sam": "/object_info/SAMLoader",
-            "pag": "/object_info/PerturbedAttentionGuidance",
-            "tvae": "/object_info/VAEDecodeTiled",
-            "vae": "/object_info/VAELoader",
-            "flux_g": "/object_info/FluxGuidance",
-            "lora": "/object_info/LoraLoaderModelOnly",
-            "up": "/object_info/UpscaleModelLoader",
-            "iid": "/object_info/InstantIDModelLoader",
-            "cn": "/object_info/ControlNetLoader",
-            "apply_iid": "/object_info/ApplyInstantID",
-            "solid_mask": "/object_info/SolidMask",
+        # Fetch all installed nodes in ONE single HTTP request (/object_info) over keep-alive;
+        # fall back to sequential single-socket probes only if /object_info fails.
+        node_names = {
+            "ckpt": "CheckpointLoaderSimple",
+            "pulid": "PulidModelLoader",
+            "ipa_loader": "IPAdapterModelLoader",
+            "clip_vision": "CLIPVisionLoader",
+            "ipa_adv": "IPAdapterAdvanced",
+            "det": "UltralyticsDetectorProvider",
+            "fd": "FaceDetailer",
+            "sam": "SAMLoader",
+            "pag": "PerturbedAttentionGuidance",
+            "tvae": "VAEDecodeTiled",
+            "vae": "VAELoader",
+            "flux_g": "FluxGuidance",
+            "lora": "LoraLoaderModelOnly",
+            "up": "UpscaleModelLoader",
+            "iid": "InstantIDModelLoader",
+            "cn": "ControlNetLoader",
+            "apply_iid": "ApplyInstantID",
+            "solid_mask": "SolidMask",
         }
         probes: dict[str, Any] = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            fut_map = {ex.submit(_fetch_opt, p): key for key, p in probe_paths.items()}
-            for fut in concurrent.futures.as_completed(fut_map):
-                probes[fut_map[fut]] = fut.result()
-
-        queue_size = 0
-        q_data = probes.get("queue")
-        if isinstance(q_data, dict):
-            running = q_data.get("queue_running", [])
-            pending = q_data.get("queue_pending", [])
-            queue_size = (len(running) if isinstance(running, list) else 0) + (
-                len(pending) if isinstance(pending, list) else 0
+        full_info: Any = None
+        try:
+            full_info = _http_json(
+                f"{url}/object_info", timeout=max(timeout * 2.5, 16.0), retries=2
             )
+        except Exception:
+            full_info = None
+
+        if isinstance(full_info, dict) and full_info:
+            for key, nname in node_names.items():
+                if nname in full_info:
+                    probes[key] = {nname: full_info[nname]}
+        else:
+            for key, nname in node_names.items():
+                try:
+                    probes[key] = _http_json(
+                        f"{url}/object_info/{nname}", timeout=timeout, retries=2
+                    )
+                except Exception:
+                    probes[key] = None
+
+        # Self-healing retry for critical identity/checkpoint nodes if a brief Cloudflare tunnel jitter
+        # dropped an individual probe (prevents partial "SDXL with pulid_available=False" zombie status!)
+        critical_keys = ("ckpt", "pulid", "ipa_loader", "clip_vision", "ipa_adv", "solid_mask", "det", "fd")
+        missing_critical = [k for k in critical_keys if not probes.get(k)]
+        if missing_critical and full_info is None:
+            time.sleep(0.35)
+            for key in missing_critical:
+                nname = node_names[key]
+                try:
+                    probes[key] = _http_json(
+                        f"{url}/object_info/{nname}", timeout=max(timeout, 8.0), retries=2
+                    )
+                except Exception:
+                    pass
 
         checkpoint_file = DEFAULT_CHECKPOINT
         sd15_checkpoint_file = ""
@@ -2613,27 +2718,23 @@ class ComfyClient:
                     }
                     image_ref = [batch_id, 0]
 
-            use_regional_multi_people = (
-                multi_person_refs
-                and len(subject_batch_refs) >= 2
-                and allow_ipadapter
-                and ipadapter_supports_mask
-            )
+            is_multi_people = multi_person_refs and len(subject_batch_refs) >= 2
 
-            if use_regional_multi_people:
+            if is_multi_people:
                 # N distinct people/characters (2..4):
-                # 1) Center-framed regional text conditioning locks each subject comfortably inside frame
-                # 2) Regional masked IP-Adapter transfers multi-angle hair/outfit/vibe into each zone
-                # 3) Per-subject multi-angle PuLID + FaceDetailer (after Hires) locks pure 3D face likeness!
+                # 1) Always apply center-framed regional text conditioning (core ComfyUI nodes) so each
+                #    person's name/traits stay locked inside their horizontal zone with zero global bleeding
+                # 2) When masked IP-Adapter is available, transfer multi-angle hair/outfit/structure per zone
+                # 3) Per-subject multi-angle PuLID + FaceDetailer (after Hires) reconstructs each pure face!
                 n_subj = min(len(subject_batch_refs), 4)
-                margin_frac = 0.07 if n_subj == 2 else 0.04
+                margin_frac = 0.06 if n_subj == 2 else 0.03
                 usable_frac = 1.0 - 2.0 * margin_frac
                 zone_frac = usable_frac / n_subj
-                overlap_frac = 0.04 if n_subj == 2 else 0.03
+                overlap_frac = 0.035 if n_subj == 2 else 0.025
                 band_frac = min(usable_frac, zone_frac + overlap_frac * 2)
                 band_w = max(64, int(round(width * ((1.0 / n_subj) + overlap_frac * 2))))
                 band_w = min(width, band_w)
-                feather_px = max(24, int(round(width * (0.08 if n_subj == 2 else 0.055))))
+                feather_px = max(24, int(round(width * (0.07 if n_subj == 2 else 0.05))))
 
                 # Center-framed regional text conditioning (margins prevent subjects from being cut off at edges!)
                 subj_texts = list(subject_prompts or [])
@@ -2650,7 +2751,7 @@ class ComfyClient:
                     x_frac = max(0.02, min(1.0 - band_frac - 0.02, x_frac))
                     workflow[enc_id] = {
                         "class_type": "CLIPTextEncode",
-                        "inputs": {"text": f"{stxt}, clear unobstructed face, realistic photo, sharp focus", "clip": ["1", 1]},
+                        "inputs": {"text": f"{stxt}, clear unobstructed face looking toward camera, realistic photo, sharp focus", "clip": ["1", 1]},
                     }
                     subject_pos_refs.append([enc_id, 0])
                     workflow[area_id] = {
@@ -2661,7 +2762,7 @@ class ComfyClient:
                             "height": 0.90,
                             "x": round(x_frac, 3),
                             "y": 0.05,
-                            "strength": 1.05,
+                            "strength": 1.22,
                         },
                     }
                     workflow[comb_id] = {
@@ -2673,75 +2774,76 @@ class ComfyClient:
                     }
                     pos_ref = [comb_id, 0]
 
-                workflow["70"] = {
-                    "class_type": "SolidMask",
-                    "inputs": {"value": 0.0, "width": width, "height": height},
-                }
-                workflow["71"] = {
-                    "class_type": "SolidMask",
-                    "inputs": {"value": 1.0, "width": band_w, "height": height},
-                }
-                workflow["14"] = {
-                    "class_type": "IPAdapterModelLoader",
-                    "inputs": {"ipadapter_file": ipadapter_file},
-                }
-                workflow["15"] = {
-                    "class_type": "CLIPVisionLoader",
-                    "inputs": {"clip_name": clip_vision_file},
-                }
-
-                ipa_node_ids = ("16", "18", "19", "61")
-                for i in range(n_subj):
-                    comp_id = str(72 + i * 2)
-                    feath_id = str(73 + i * 2)
-                    ipa_id = ipa_node_ids[i]
-                    if n_subj == 1:
-                        x_pos = 0
-                    else:
-                        x_pos = int(round((width - band_w) * (i / (n_subj - 1))))
-                    x_pos = max(0, min(width - band_w, x_pos))
-
-                    workflow[comp_id] = {
-                        "class_type": "MaskComposite",
-                        "inputs": {
-                            "destination": ["70", 0],
-                            "source": ["71", 0],
-                            "x": x_pos,
-                            "y": 0,
-                            "operation": "add",
-                        },
+                if allow_ipadapter and ipadapter_supports_mask:
+                    workflow["70"] = {
+                        "class_type": "SolidMask",
+                        "inputs": {"value": 0.0, "width": width, "height": height},
                     }
-                    workflow[feath_id] = {
-                        "class_type": "FeatherMask",
-                        "inputs": {
-                            "mask": [comp_id, 0],
-                            "left": feather_px if i > 0 else 0,
-                            "top": 0,
-                            "right": feather_px if i < (n_subj - 1) else 0,
-                            "bottom": 0,
-                        },
+                    workflow["71"] = {
+                        "class_type": "SolidMask",
+                        "inputs": {"value": 1.0, "width": band_w, "height": height},
                     }
-                    ipa_in: dict[str, Any] = dict(ipadapter_defaults or {})
-                    ipa_in.update(
-                        {
-                            "model": model_ref,
-                            "ipadapter": ["14", 0],
-                            "clip_vision": ["15", 0],
-                            "image": subject_batch_refs[i],
-                            "attn_mask": [feath_id, 0],
-                            "weight": 0.45,
-                            "weight_type": "ease in-out",
-                            "combine_embeds": "average",
-                            "start_at": 0.0,
-                            "end_at": 0.60,
-                            "embeds_scaling": "V only",
+                    workflow["14"] = {
+                        "class_type": "IPAdapterModelLoader",
+                        "inputs": {"ipadapter_file": ipadapter_file},
+                    }
+                    workflow["15"] = {
+                        "class_type": "CLIPVisionLoader",
+                        "inputs": {"clip_name": clip_vision_file},
+                    }
+
+                    ipa_node_ids = ("16", "18", "19", "61")
+                    for i in range(n_subj):
+                        comp_id = str(72 + i * 2)
+                        feath_id = str(73 + i * 2)
+                        ipa_id = ipa_node_ids[i]
+                        if n_subj == 1:
+                            x_pos = 0
+                        else:
+                            x_pos = int(round((width - band_w) * (i / (n_subj - 1))))
+                        x_pos = max(0, min(width - band_w, x_pos))
+
+                        workflow[comp_id] = {
+                            "class_type": "MaskComposite",
+                            "inputs": {
+                                "destination": ["70", 0],
+                                "source": ["71", 0],
+                                "x": x_pos,
+                                "y": 0,
+                                "operation": "add",
+                            },
                         }
-                    )
-                    workflow[ipa_id] = {
-                        "class_type": "IPAdapterAdvanced",
-                        "inputs": ipa_in,
-                    }
-                    model_ref = [ipa_id, 0]
+                        workflow[feath_id] = {
+                            "class_type": "FeatherMask",
+                            "inputs": {
+                                "mask": [comp_id, 0],
+                                "left": feather_px if i > 0 else 0,
+                                "top": 0,
+                                "right": feather_px if i < (n_subj - 1) else 0,
+                                "bottom": 0,
+                            },
+                        }
+                        ipa_in: dict[str, Any] = dict(ipadapter_defaults or {})
+                        ipa_in.update(
+                            {
+                                "model": model_ref,
+                                "ipadapter": ["14", 0],
+                                "clip_vision": ["15", 0],
+                                "image": subject_batch_refs[i],
+                                "attn_mask": [feath_id, 0],
+                                "weight": 0.68,
+                                "weight_type": "ease in-out",
+                                "combine_embeds": "average",
+                                "start_at": 0.0,
+                                "end_at": 0.78,
+                                "embeds_scaling": "K+V",
+                            }
+                        )
+                        workflow[ipa_id] = {
+                            "class_type": "IPAdapterAdvanced",
+                            "inputs": ipa_in,
+                        }
+                        model_ref = [ipa_id, 0]
 
                 use_per_person_pulid_detailer = bool(allow_pulid and allow_face)
             else:
@@ -3027,9 +3129,9 @@ class ComfyClient:
             return fd_in
 
         if use_per_person_pulid_detailer and len(load_ids) >= 2:
-            # Per-person PuLID + FaceDetailer + SAM:
-            # Crop each subject's horizontal zone, repaint ONLY that person's face with 100% pure
-            # PuLID identity (weight=0.95, denoise=0.58) and paste seamlessly back!
+            # Per-person PuLID + FaceDetailer (full dilated YOLO face bbox without tight SAM inner-skin clamp):
+            # Crop each subject's horizontal zone, reconstruct ONLY that person's complete face/forehead/tattoos
+            # with 100% pure multi-angle PuLID identity (weight=1.0, denoise=0.68) and composite seamlessly!
             workflow["40"] = {
                 "class_type": "UltralyticsDetectorProvider",
                 "inputs": {"model_name": face_detailer_model},
@@ -3047,9 +3149,13 @@ class ComfyClient:
                 "inputs": {"provider": insightface_provider},
             }
             n_subj = min(len(load_ids), 4)
+            pad_px = int(round(cur_w * 0.015))
+            min_face_px = max(28, int(round(cur_h * 0.035)))
             for i in range(n_subj):
-                zx = int(round(cur_w * i / n_subj))
-                zx2 = int(round(cur_w * (i + 1) / n_subj))
+                base_x = int(round(cur_w * i / n_subj))
+                base_x2 = int(round(cur_w * (i + 1) / n_subj))
+                zx = max(0, base_x - (pad_px if i > 0 else 0))
+                zx2 = min(cur_w, base_x2 + (pad_px if i < n_subj - 1 else 0))
                 zw = max(64, zx2 - zx)
 
                 crop_id = f"90{i}"
@@ -3076,18 +3182,25 @@ class ComfyClient:
                         "face_analysis": ["12", 0],
                         "image": subject_batch_refs[i],
                         "method": "fidelity",
-                        "weight": 0.98,
+                        "weight": 1.0,
                         "start_at": 0.0,
                         "end_at": 1.0,
                     },
                 }
                 fd_inputs = _make_detailer_inputs(
-                    [crop_id, 0], "40", used_seed + 10 + i, 0.62, 2.8
+                    [crop_id, 0], "40", used_seed + 10 + i, 0.68, 2.6
                 )
+                # Use full dilated face bbox (not tight inner-cheek SAM mask) so PuLID can freely reshape
+                # hairline, forehead tattoos, eyebrows, jawline, and facial proportions!
+                fd_inputs.pop("sam_model_opt", None)
                 fd_inputs["model"] = [pulid_id, 0]
                 if i < len(subject_pos_refs):
                     fd_inputs["positive"] = subject_pos_refs[i]
-                fd_inputs["steps"] = max(detail_steps or 22, 22)
+                fd_inputs["steps"] = max(detail_steps or 24, 24)
+                fd_inputs["bbox_threshold"] = 0.35
+                fd_inputs["bbox_dilation"] = 22
+                fd_inputs["feather"] = 20
+                fd_inputs["drop_size"] = min_face_px
                 workflow[fd_id] = {
                     "class_type": "FaceDetailer",
                     "inputs": fd_inputs,
@@ -3104,7 +3217,7 @@ class ComfyClient:
                 }
                 final_image_ref = [comp_id, 0]
         elif allow_face:
-            face_denoise = 0.25 if multi_person_refs else (0.30 if uploaded_refs else 0.40)
+            face_denoise = 0.25 if multi_person_refs else (0.42 if uploaded_refs else 0.40)
             workflow["40"] = {
                 "class_type": "UltralyticsDetectorProvider",
                 "inputs": {"model_name": face_detailer_model},
@@ -3222,6 +3335,7 @@ class ComfyClient:
         on_preview: Callable[[bytes, str], None] | None = None,
         on_remote_files: Callable[[dict[str, Any]], None] | None = None,
         on_resolved_people: Callable[[list[str]], None] | None = None,
+        on_server_status: Callable[[ServerStatus], None] | None = None,
         base_image_path: str | None = None,
         edit_denoise: float = 0.62,
         poll_timeout: float = 360.0,
@@ -3244,14 +3358,34 @@ class ComfyClient:
                 raise GenerationCancelled("Генерация отменена")
 
         status = server_status
-        if status is None or not status.online:
-            status = ComfyClient.check_server(url)
+        # Re-probe server if offline OR if cached status had ANY partial tunnel probe failure
+        # (e.g. model_name fell back to "SDXL" or PuLID/FaceDetailer/IP-Adapter vanished over trycloudflare)
+        need_reprobe = (
+            status is None
+            or not status.online
+            or status.model_name == "SDXL"
+            or (
+                local_tier != 1
+                and not status.sd15_checkpoint_file
+                and (
+                    not status.pulid_available
+                    or not status.face_detailer_available
+                    or not status.ipadapter_available
+                )
+            )
+        )
+        if need_reprobe:
+            report("Синхронизация возможностей сервера ComfyUI...", percent=1)
+            status = ComfyClient.check_server(url, timeout=8.0)
             if not status.online:
                 raise ComfyError(status.error or "Сервер ComfyUI недоступен")
+            if on_server_status:
+                on_server_status(status)
 
         valid_refs = [p for p in ref_images if p and Path(p).is_file()]
         auto_people_names: list[str] = []
         auto_people_descs: list[str] = []
+        auto_people_roles: list[str] = []
         auto_people_ref_groups: list[list[str]] = []
         multi_person_refs = False
         prompt_for_translation = prompt
@@ -3269,29 +3403,48 @@ class ComfyClient:
             try:
                 resolved = resolve_prompt_people(
                     prompt,
-                    fetch_refs=can_use_identity_nodes,
+                    fetch_refs=(local_tier != 1),
                     max_people=max_web_slots,
                     cancel_event=cancel_event,
                     on_stage=lambda s: report(s, percent=1),
                 )
                 prompt_for_translation = resolved.cleaned_prompt
-                for person in resolved.people:
-                    p_paths = [
-                        p for p in (person.ref_image_paths or ([person.ref_image_path] if person.ref_image_path else []))
-                        if p and Path(p).is_file()
-                    ]
-                    if p_paths:
-                        auto_people_ref_groups.append(p_paths[:3])
-                        auto_people_names.append(person.canonical_en)
-                        desc = (
-                            f"{person.canonical_en}, {person.description_en}"
-                            if person.description_en
-                            else person.canonical_en
-                        )
-                        auto_people_descs.append(desc)
-                if auto_people_names and on_resolved_people:
-                    on_resolved_people(auto_people_names)
+                # If people were recognized in prompt but initial server check missed PuLID/IP-Adapter
+                # over the tunnel, do one final targeted re-probe before deciding!
+                if resolved.people and local_tier != 1 and not can_use_identity_nodes:
+                    status = ComfyClient.check_server(url, timeout=10.0)
+                    if status.online and on_server_status:
+                        on_server_status(status)
+                    can_use_identity_nodes = (
+                        status.pulid_available or status.instantid_available or status.ipadapter_available
+                    )
+                if can_use_identity_nodes:
+                    for person in resolved.people:
+                        p_paths = [
+                            p for p in (person.ref_image_paths or ([person.ref_image_path] if person.ref_image_path else []))
+                            if p and Path(p).is_file()
+                        ]
+                        if p_paths:
+                            auto_people_ref_groups.append(p_paths[:3])
+                            auto_people_names.append(person.canonical_en)
+                            auto_people_roles.append(person.role_noun or "person")
+                            desc = (
+                                f"{person.canonical_en}, {person.description_en}"
+                                if person.description_en
+                                else person.canonical_en
+                            )
+                            auto_people_descs.append(desc)
+                    if auto_people_names and on_resolved_people:
+                        on_resolved_people(auto_people_names)
+                elif resolved.people and local_tier is None:
+                    raise ComfyError(
+                        "Сервер ComfyUI не ответил списком нейросетей переноса лица (PuLID / IP-Adapter) "
+                        "через туннель cloudflared. Нажми «Проверить» во вкладке «Сервер» или убедись, "
+                        "что скрипт в Kaggle полностью докачал модели."
+                    )
             except GenerationCancelled:
+                raise
+            except ComfyError:
                 raise
             except Exception:
                 # Never fail generation if internet lookup is unavailable
@@ -3365,6 +3518,8 @@ class ComfyClient:
             )
 
         check_cancel()
+        if multi_person_refs:
+            prompt_for_translation = _rewrite_cameraman_in_frame_ru(prompt_for_translation)
         effective_prompt = prompt_for_translation
         if _CYRILLIC_RE.search(prompt_for_translation):
             report("Перевод промпта на английский...")
@@ -3377,23 +3532,14 @@ class ComfyClient:
                 if valid_refs and auto_people_names
                 else list(auto_people_names)
             )
-            if len(subject_labels) == 2:
-                effective_prompt = (
-                    f"Two distinct subjects standing side by side: on the left {subject_labels[0]}, "
-                    f"on the right {subject_labels[1]}. {effective_prompt}"
-                )
-            elif len(subject_labels) == 3:
-                effective_prompt = (
-                    f"Three distinct subjects standing side by side from left to right: "
-                    f"on the left {subject_labels[0]}, in the center {subject_labels[1]}, "
-                    f"on the right {subject_labels[2]}. {effective_prompt}"
-                )
-            elif len(subject_labels) >= 4:
-                effective_prompt = (
-                    f"Four distinct subjects standing side by side from left to right: "
-                    f"{subject_labels[0]}, {subject_labels[1]}, {subject_labels[2]}, "
-                    f"and {subject_labels[3]}. {effective_prompt}"
-                )
+            subject_roles = (
+                ["person"] + auto_people_roles
+                if valid_refs and auto_people_roles
+                else list(auto_people_roles)
+            )
+            effective_prompt = _build_multiperson_global_prompt(
+                effective_prompt, subject_labels, subject_roles
+            )
         effective_prompt = _enhance_prompt_for_sdxl(
             effective_prompt, multi_subject=multi_person_refs
         )
