@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import concurrent.futures
 from dataclasses import dataclass, field
+import html as html_lib
 from io import BytesIO
 import json
 import os
@@ -23,8 +24,15 @@ from vinu.version import APP_VERSION
 
 AUTO_REFS_DIR = DATA_DIR / "auto_refs"
 _CACHE_TTL_SECONDS = 14 * 24 * 3600  # 14 days
-_MAX_CACHED_REFS = 80
-_CACHE_SCHEMA_VERSION = 3
+_MAX_CACHED_REFS = 150
+_CACHE_SCHEMA_VERSION = 4
+_REFS_PER_PERSON = 3
+
+_WATERMARK_DOMAINS = (
+    "alamy.com", "shutterstock.com", "istockphoto.com", "depositphotos.com",
+    "123rf.com", "dreamstime.com", "gettyimages.", "vecteezy.com", "freepik.com",
+    "stock.adobe.com", "pond5.com", "bigstockphoto.com", "agefotostock.com",
+)
 
 # Standard Russian ЙЦУКЕН <-> English QWERTY keyboard maps
 _RU_CHARS = "йцукенгшщзхъфывапролджэячсмитьбюЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ"
@@ -167,13 +175,14 @@ _STOPWORDS = frozenset({
 
 @dataclass
 class ResolvedPerson:
-    """A recognized person or character with a verified local reference photo."""
+    """A recognized person or character with 1..3 verified multi-angle local reference photos."""
 
     qid: str
     original_span: str
     canonical_en: str
     description_en: str
     ref_image_path: str
+    ref_image_paths: list[str] = field(default_factory=list)
     source: str = "wikimedia"
 
 
@@ -631,14 +640,61 @@ def _wiki_pageimage_url(
     return None
 
 
+_BAD_TITLE_WORDS = (
+    " x ", " feat", " ft.", " vs ", "type beat", "ableton", "fl studio",
+    "collage", "meme", "мем", "коллаж", "обложка", "cover", "wallpaper",
+)
+
+
+def _is_clean_card_title(title: str) -> bool:
+    low = f" {title.lower()} "
+    return not any(w in low for w in _BAD_TITLE_WORDS)
+
+
+def _dhash_64(img: Image.Image) -> int:
+    """Compute a 64-bit difference hash to deduplicate near-identical cropped portraits."""
+    small = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    px = list(small.getdata())
+    bits = 0
+    for row in range(8):
+        base = row * 9
+        for col in range(8):
+            bits = (bits << 1) | (1 if px[base + col] > px[base + col + 1] else 0)
+    return bits
+
+
+def _hamming_dist(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def _matches_entity_name(text: str, name_tokens: list[str]) -> bool:
+    """Ensure a search result title/URL actually mentions the target person/character."""
+    if not name_tokens:
+        return True
+    low = text.lower()
+    return any(tok in low for tok in name_tokens)
+
+
+def _is_clean_image_url(url: str) -> bool:
+    low = url.lower()
+    if not low.startswith("http"):
+        return False
+    if any(dom in low for dom in _WATERMARK_DOMAINS):
+        return False
+    if any(bad in low for bad in (".svg", ".gif", "logo", "icon", "placeholder", "avatar_default")):
+        return False
+    return True
+
+
 def _search_duckduckgo_portrait_urls(
     query: str,
+    name_tokens: list[str],
     cancel_event: threading.Event | None = None,
-    limit: int = 6,
+    limit: int = 8,
     is_human: bool = True,
 ) -> list[str]:
-    """Search DuckDuckGo Images (vqd -> i.js) for clean frontal portraits."""
-    q_str = f"{query} face portrait close up" if is_human else f"{query} character portrait"
+    """Search DuckDuckGo Images (vqd -> i.js) with strict name-relevance & watermark filtering."""
+    q_str = f"{query} portrait face" if is_human else f"{query} character portrait"
     ua = (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -663,7 +719,7 @@ def _search_duckduckgo_portrait_urls(
 
         qs_img = urllib.parse.urlencode(
             {
-                "l": "us-en",
+                "l": "wt-wt",
                 "o": "json",
                 "q": q_str,
                 "vqd": vqd,
@@ -689,11 +745,13 @@ def _search_duckduckgo_portrait_urls(
         for item in data.get("results") or []:
             if not isinstance(item, dict):
                 continue
-            u = str(item.get("image") or item.get("thumbnail") or "").strip()
-            if not u.startswith("http") or u in seen:
+            u = str(item.get("image") or "").strip()
+            title = str(item.get("title") or "")
+            page_url = str(item.get("url") or "")
+            if not _is_clean_image_url(u) or u in seen:
                 continue
-            low = u.lower()
-            if any(bad in low for bad in (".svg", ".gif", "logo", "icon", "placeholder")):
+            # Strictly require the target person's name in title or URL (blocks random stock photos!)
+            if not _matches_entity_name(f"{title} {page_url} {u}", name_tokens):
                 continue
             seen.add(u)
             urls.append(u)
@@ -706,17 +764,18 @@ def _search_duckduckgo_portrait_urls(
 
 def _search_wikimedia_commons_urls(
     query: str,
+    name_tokens: list[str],
     cancel_event: threading.Event | None = None,
-    limit: int = 5,
+    limit: int = 6,
 ) -> list[str]:
-    """Search Wikimedia Commons File namespace for additional verified portrait photos."""
+    """Search Wikimedia Commons File namespace for verified portrait photos matching the entity."""
     qs = urllib.parse.urlencode(
         {
             "action": "query",
             "generator": "search",
             "gsrsearch": f"{query} filetype:bitmap",
             "gsrnamespace": 6,
-            "gsrlimit": max(limit * 2, 10),
+            "gsrlimit": max(limit * 3, 14),
             "prop": "imageinfo",
             "iiprop": "url|size|mime",
             "iiurlwidth": 900,
@@ -735,8 +794,11 @@ def _search_wikimedia_commons_urls(
             for page in pages.values():
                 if not isinstance(page, dict):
                     continue
-                title = str(page.get("title") or "").lower()
-                if any(bad in title for bad in ("logo", "signature", "autograph", "concert", "stage", "guitar")):
+                title = str(page.get("title") or "")
+                tlow = title.lower()
+                if not _matches_entity_name(tlow, name_tokens):
+                    continue
+                if any(bad in tlow for bad in ("logo", "signature", "autograph", "concert", "stage", "guitar", "album", "cover")):
                     continue
                 infos = page.get("imageinfo") or []
                 if not infos or not isinstance(infos[0], dict):
@@ -757,18 +819,12 @@ def _search_wikimedia_commons_urls(
 
 def _search_bing_portrait_urls(
     query: str,
+    name_tokens: list[str],
     cancel_event: threading.Event | None = None,
-    limit: int = 6,
+    limit: int = 8,
     is_human: bool = True,
 ) -> list[str]:
-    """Search Bing Images for clean frontal headshots (humans) or official character portraits."""
-    if is_human:
-        q_str = f"{query} face portrait close up"
-        qft = "+filterui:face-face+filterui:photo-photo"
-    else:
-        q_str = f"{query} character portrait"
-        qft = "+filterui:imagesize-medium"
-    qs = urllib.parse.urlencode({"q": q_str, "qft": qft, "first": 1, "count": max(limit * 2, 12)})
+    """Search Bing Images and parse per-card JSON metadata with strict name-relevance check."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -777,13 +833,21 @@ def _search_bing_portrait_urls(
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
     }
-    for endpoint in (
-        f"https://www.bing.com/images/async?{qs}",
-        f"https://www.bing.com/images/search?{qs}",
-    ):
+    if is_human:
+        queries = (
+            (f"{query} headshot portrait photo", "+filterui:face-face+filterui:photo-photo"),
+            (f"{query} portrait photo", "+filterui:photo-photo"),
+        )
+    else:
+        queries = ((f"{query} character portrait", "+filterui:imagesize-medium"),)
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for q_str, qft in queries:
+        qs = urllib.parse.urlencode({"q": q_str, "qft": qft, "first": 1, "count": max(limit * 2, 16)})
         try:
             status, raw = _http_get_bytes(
-                endpoint,
+                f"https://www.bing.com/images/async?{qs}",
                 timeout=6.0,
                 headers=headers,
                 cancel_event=cancel_event,
@@ -791,32 +855,31 @@ def _search_bing_portrait_urls(
             if status != 200 or not raw:
                 continue
             html_text = raw.decode("utf-8", errors="ignore")
-            raw_urls = re.findall(r"murl&quot;:&quot;(https?://[^&]+?)&quot;", html_text)
-            if not raw_urls:
-                raw_urls = re.findall(r'"murl"\s*:\s*"(https?://[^"]+)"', html_text)
-            if not raw_urls:
-                raw_urls = re.findall(r'turl&quot;:&quot;(https?://[^&]+?)&quot;', html_text)
-            urls: list[str] = []
-            seen: set[str] = set()
-            for u in raw_urls:
-                clean = urllib.parse.unquote(u.replace("\\u002f", "/").replace("\\/", "/"))
-                if clean in seen or not clean.startswith("http"):
+            # Bing encodes each card's JSON as {&quot;...&quot;,&quot;murl&quot;:&quot;...&quot;,...}
+            card_blobs = re.findall(r"\{&quot;[^{}]*?&quot;murl&quot;:[^{}]*?\}", html_text)
+            for blob in card_blobs:
+                try:
+                    card = json.loads(html_lib.unescape(blob))
+                except json.JSONDecodeError:
                     continue
-                low = clean.lower()
-                if any(
-                    bad in low
-                    for bad in (".svg", ".gif", "logo", "icon", "placeholder", "concert", "stage")
-                ):
+                if not isinstance(card, dict):
                     continue
-                seen.add(clean)
-                urls.append(clean)
+                u = str(card.get("murl") or "").strip()
+                title = str(card.get("t") or "")
+                purl = str(card.get("purl") or "")
+                if not _is_clean_image_url(u) or u in seen:
+                    continue
+                if not _is_clean_card_title(title):
+                    continue
+                if not _matches_entity_name(f"{title} {purl} {u}", name_tokens):
+                    continue
+                seen.add(u)
+                urls.append(u)
                 if len(urls) >= limit:
-                    break
-            if urls:
-                return urls
+                    return urls
         except Exception:
             continue
-    return []
+    return urls
 
 
 def _portrait_face_metrics(rgb_img: Image.Image) -> tuple[float, float, float, float]:
@@ -949,28 +1012,43 @@ def _prune_auto_ref_cache() -> None:
         pass
 
 
-def _fetch_best_portrait(
+def _fetch_best_portraits(
     entity: dict[str, Any],
     cancel_event: threading.Event | None = None,
-) -> tuple[str, str] | None:
-    """Download, analyze, and cache the best portrait photo for a Wikidata entity."""
+    max_refs: int = _REFS_PER_PERSON,
+) -> tuple[list[str], str] | None:
+    """Download, analyze, and cache up to 3 best multi-angle portrait photos for a Wikidata entity."""
     qid = entity["qid"]
     canonical_en = entity["canonical_en"]
-    img_path, meta_path = _cache_paths(qid)
+    ru_label = str(entity.get("ru_label") or "").strip()
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", qid) or "item"
+    meta_path = AUTO_REFS_DIR / f"{safe_id}.json"
 
     # 1. Check fresh disk cache (must match current schema version)
-    if img_path.is_file() and meta_path.is_file():
+    if meta_path.is_file():
         try:
-            age = time.time() - img_path.stat().st_mtime
+            age = time.time() - meta_path.stat().st_mtime
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if (
                 age < _CACHE_TTL_SECONDS
-                and img_path.stat().st_size > 4000
                 and int(meta.get("schema", 1)) >= _CACHE_SCHEMA_VERSION
             ):
-                return str(img_path), str(meta.get("source") or "cache")
+                cached_files = [
+                    str(p)
+                    for p in (meta.get("files") or [])
+                    if p and Path(p).is_file() and Path(p).stat().st_size > 4000
+                ]
+                if cached_files:
+                    return cached_files[:max_refs], str(meta.get("source") or "cache")
         except Exception:
             pass
+
+    # Build strict name-relevance tokens (EN + RU last/full tokens of len >= 4)
+    name_tokens: list[str] = []
+    for raw_name in (canonical_en, ru_label):
+        for tok in re.findall(r"[A-Za-zА-Яа-яЁё0-9]{4,}", raw_name.lower()):
+            if tok not in name_tokens:
+                name_tokens.append(tok)
 
     is_human = bool(entity.get("is_human", True))
     candidate_urls: list[tuple[str, str]] = []  # (source, url)
@@ -981,24 +1059,28 @@ def _fetch_best_portrait(
             seen_urls.add(u)
             candidate_urls.append((src, u))
 
-    # Query Bing, DuckDuckGo, and Wikimedia Commons in parallel for fast, reliable portrait discovery
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        f_bing = ex.submit(
-            _search_bing_portrait_urls, canonical_en, cancel_event, 5, is_human
-        )
-        f_ddg = ex.submit(
-            _search_duckduckgo_portrait_urls, canonical_en, cancel_event, 5, is_human
-        )
-        f_wmc = ex.submit(_search_wikimedia_commons_urls, canonical_en, cancel_event, 4)
+    # Query Bing (EN + RU if available), DuckDuckGo, and Wikimedia Commons in parallel
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [
+            ex.submit(_search_bing_portrait_urls, canonical_en, name_tokens, cancel_event, 6, is_human),
+            ex.submit(_search_duckduckgo_portrait_urls, canonical_en, name_tokens, cancel_event, 6, is_human),
+            ex.submit(_search_wikimedia_commons_urls, canonical_en, name_tokens, cancel_event, 5),
+        ]
+        if ru_label and ru_label.lower() != canonical_en.lower():
+            futs.append(
+                ex.submit(_search_bing_portrait_urls, ru_label, name_tokens, cancel_event, 5, is_human)
+            )
 
-        for u in (f_bing.result() or []):
-            _add_cand("web_face", u)
-        for u in (f_ddg.result() or []):
-            _add_cand("web_face", u)
-        for u in (f_wmc.result() or []):
-            _add_cand("wikimedia_search", u)
+        for idx_f, fut in enumerate(futs):
+            try:
+                found = fut.result() or []
+            except Exception:
+                found = []
+            src_tag = "wikimedia_search" if idx_f == 2 else "web_face"
+            for u in found:
+                _add_cand(src_tag, u)
 
-    # Wikidata P18 as additional fallback candidate
+    # Wikidata P18 as additional verified fallback candidate
     p18 = entity.get("p18_filename") or ""
     if p18 and not p18.lower().endswith((".svg", ".gif", ".ogv", ".webm", ".pdf")):
         encoded = urllib.parse.quote(p18.replace(" ", "_"))
@@ -1008,7 +1090,7 @@ def _fetch_best_portrait(
         )
 
     # Wikipedia pageimages fallback if still sparse
-    if len(candidate_urls) < 2:
+    if len(candidate_urls) < 3:
         for wlang, key in (("en", "enwiki"), ("ru", "ruwiki")):
             title = entity.get(key) or ""
             if title:
@@ -1020,54 +1102,73 @@ def _fetch_best_portrait(
     if not candidate_urls:
         return None
 
-    best_score = -99.0
-    best_img: Image.Image | None = None
-    best_source = "web_face"
-
-    for source, url in candidate_urls[:10]:
+    # Download and score up to 12 candidates in parallel, keeping top max_refs distinct images
+    def _dl_and_score(item: tuple[str, str]) -> tuple[float, str, Image.Image] | None:
+        source, url = item
         if cancel_event and cancel_event.is_set():
             return None
         try:
             status, raw = _http_get_bytes(url, timeout=6.0, cancel_event=cancel_event)
             if status != 200 or not raw:
-                continue
+                return None
             analyzed = _analyze_and_prepare_reference(raw, is_human=is_human)
             if not analyzed:
-                continue
+                return None
             score, rgb_img = analyzed
             if source == "web_face":
-                score += 1.2
-            if score > best_score:
-                best_score = score
-                best_img = rgb_img
-                best_source = source
-            # Stop early only when a frontal headshot scores exceptionally high
-            if source == "web_face" and score >= 8.0:
-                break
+                score += 1.0
+            return score, source, rgb_img
         except Exception:
-            continue
+            return None
 
-    if best_img is None:
+    scored: list[tuple[float, str, Image.Image]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for res in ex.map(_dl_and_score, candidate_urls[:12]):
+            if res is not None:
+                scored.append(res)
+
+    if not scored:
         return None
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    # Pick top max_refs genuinely different angles (deduplicated via 64-bit perceptual dHash)
+    chosen: list[tuple[float, str, Image.Image]] = []
+    chosen_hashes: list[int] = []
+    for sc, src, img in scored:
+        h = _dhash_64(img)
+        if any(_hamming_dist(h, prev_h) <= 10 for prev_h in chosen_hashes):
+            continue
+        chosen_hashes.append(h)
+        chosen.append((sc, src, img))
+        if len(chosen) >= max_refs:
+            break
+    if not chosen and scored:
+        chosen.append(scored[0])
 
     try:
         AUTO_REFS_DIR.mkdir(parents=True, exist_ok=True)
-        best_img.save(img_path, format="PNG")
+        saved_paths: list[str] = []
+        for idx_c, (_, _, rgb_img) in enumerate(chosen):
+            out_p = AUTO_REFS_DIR / f"{safe_id}_{idx_c}.png"
+            rgb_img.save(out_p, format="PNG")
+            saved_paths.append(str(out_p))
+        top_score, top_source, _ = chosen[0]
         meta_path.write_text(
             json.dumps(
                 {
                     "schema": _CACHE_SCHEMA_VERSION,
                     "qid": qid,
                     "canonical_en": canonical_en,
-                    "source": best_source,
-                    "score": round(best_score, 2),
+                    "source": top_source,
+                    "score": round(top_score, 2),
+                    "files": saved_paths,
                 },
                 ensure_ascii=False,
             ),
             encoding="utf-8",
         )
         _prune_auto_ref_cache()
-        return str(img_path), best_source
+        return saved_paths, top_source
     except OSError:
         return None
 
@@ -1173,10 +1274,10 @@ def resolve_prompt_people(
     if on_stage:
         on_stage(f"Загрузка референсов: {names_preview}...")
 
-    # Fetch and analyze portraits in parallel
+    # Fetch and analyze multi-angle portraits (up to 3 per person) in parallel
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_people) as ex:
         futs = [
-            (phrase, ent, ex.submit(_fetch_best_portrait, ent, cancel_event))
+            (phrase, ent, ex.submit(_fetch_best_portraits, ent, cancel_event, _REFS_PER_PERSON))
             for phrase, ent in deduped
         ]
         for phrase, ent, fut in futs:
@@ -1184,14 +1285,15 @@ def resolve_prompt_people(
                 fetched = fut.result()
             except Exception:
                 fetched = None
-            ref_path, src = fetched if fetched else ("", "wikidata")
+            ref_paths, src = fetched if fetched else ([], "wikidata")
             result.people.append(
                 ResolvedPerson(
                     qid=ent["qid"],
                     original_span=phrase,
                     canonical_en=ent["canonical_en"],
                     description_en=ent["description_en"],
-                    ref_image_path=ref_path,
+                    ref_image_path=ref_paths[0] if ref_paths else "",
+                    ref_image_paths=ref_paths,
                     source=src,
                 )
             )

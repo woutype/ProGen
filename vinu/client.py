@@ -88,7 +88,8 @@ QUALITY_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_NEGATIVE_PROMPT = (
-    "blurry, low quality, worst quality, jpeg artifacts, watermark, signature, "
+    "blurry, low quality, worst quality, jpeg artifacts, watermark, signature, text, logo, "
+    "cropped head, cut off person, out of frame, half face at edge, duplicate person, twin, clone, same face, "
     "deformed, disfigured, bad anatomy, extra limbs, fused limbs, extra legs, extra arms, "
     "extra fingers, fused fingers, mutated hands, malformed hands, plastic skin, "
     "asymmetric eyes, cross-eyed, weird teeth, waxy face"
@@ -140,18 +141,27 @@ def resolve_aspect_size(aspect: str, ref_images: list[str] | None = None) -> tup
     return ASPECT_SIZES.get(aspect, (832, 1152))
 
 
-def _enhance_prompt_for_sdxl(prompt: str) -> str:
-    """Add subtle photographic detail cues only to very short prompts without style keywords."""
+def _enhance_prompt_for_sdxl(prompt: str, *, multi_subject: bool = False) -> str:
+    """Universal system composition & quality prompt applied cleanly to every generation."""
     cleaned = prompt.strip()
     if not cleaned:
         return cleaned
-    words = cleaned.split()
-    if len(words) < 10 and not _STYLE_HINTS_RE.search(cleaned):
-        return (
-            f"{cleaned}, natural lighting, realistic photo, sharp focus, "
-            "detailed skin texture, 85mm lens"
+    is_stylized = bool(_STYLE_HINTS_RE.search(cleaned))
+    if multi_subject:
+        comp_cue = (
+            "medium wide shot, well-composed balanced framing, all people completely visible inside the frame "
+            "with comfortable margins, clear unobstructed faces, natural interaction"
         )
-    return cleaned
+    else:
+        comp_cue = (
+            "well-composed balanced framing, subject completely inside the frame, natural proportions"
+        )
+    if is_stylized:
+        return f"{cleaned}, {comp_cue}, masterpiece, high detail"
+    return (
+        f"{cleaned}, {comp_cue}, realistic candid photograph, natural lighting, "
+        "sharp focus on faces, detailed skin texture, 50mm lens"
+    )
 
 ACCENT_HEX_MAP: dict[str, str] = {
     "emerald": "#10B981",
@@ -2225,6 +2235,7 @@ class ComfyClient:
         ipadapter_defaults: dict[str, Any] | None = None,
         ipadapter_supports_mask: bool = False,
         multi_person_refs: bool = False,
+        subject_ref_groups: list[list[str]] | None = None,
         subject_prompts: list[str] | None = None,
         instantid_file: str = "",
         instantid_controlnet_file: str = "",
@@ -2548,51 +2559,83 @@ class ComfyClient:
         # Preserve clean SDXL+LoRA model ref before IP-Adapter so per-person PuLID stays 100% pure
         base_sdxl_model_ref: list[Any] = list(model_ref)
         load_ids: list[str] = []
+        subject_batch_refs: list[list[Any]] = []
         subject_pos_refs: list[list[Any]] = []
         use_per_person_pulid_detailer = False
 
-        if uploaded_refs:
-            for idx, ref_name in enumerate(uploaded_refs[:4]):
-                node_id = str(20 + idx)
-                workflow[node_id] = {
-                    "class_type": "LoadImage",
-                    "inputs": {"image": ref_name},
-                }
-                load_ids.append(node_id)
+        if uploaded_refs or subject_ref_groups:
+            if multi_person_refs and subject_ref_groups and len(subject_ref_groups) >= 2:
+                # Multi-person with 1..3 multi-angle reference photos per subject!
+                for s_idx, grp in enumerate(subject_ref_groups[:4]):
+                    grp_valid = [g for g in grp[:3] if g]
+                    if not grp_valid:
+                        continue
+                    grp_loads: list[str] = []
+                    for r_idx, ref_name in enumerate(grp_valid):
+                        nid = f"2{s_idx}{r_idx}"
+                        workflow[nid] = {
+                            "class_type": "LoadImage",
+                            "inputs": {"image": ref_name},
+                        }
+                        grp_loads.append(nid)
+                    batch_ref: list[Any] = [grp_loads[0], 0]
+                    for b_idx, next_nid in enumerate(grp_loads[1:]):
+                        bid = f"3{s_idx}{b_idx}"
+                        workflow[bid] = {
+                            "class_type": "ImageBatch",
+                            "inputs": {"image1": batch_ref, "image2": [next_nid, 0]},
+                        }
+                        batch_ref = [bid, 0]
+                    load_ids.append(grp_loads[0])
+                    subject_batch_refs.append(batch_ref)
+                primary_ref = subject_batch_refs[0] if subject_batch_refs else [load_ids[0], 0]
+                image_ref = primary_ref
+            else:
+                for idx, ref_name in enumerate(uploaded_refs[:4]):
+                    node_id = str(20 + idx)
+                    workflow[node_id] = {
+                        "class_type": "LoadImage",
+                        "inputs": {"image": ref_name},
+                    }
+                    load_ids.append(node_id)
+                    subject_batch_refs.append([node_id, 0])
 
-            primary_ref: list[Any] = [load_ids[0], 0]
-            image_ref: list[Any] = primary_ref
-            for idx, next_id in enumerate(load_ids[1:]):
-                batch_id = str(30 + idx)
-                workflow[batch_id] = {
-                    "class_type": "ImageBatch",
-                    "inputs": {
-                        "image1": image_ref,
-                        "image2": [next_id, 0],
-                    },
-                }
-                image_ref = [batch_id, 0]
+                primary_ref = [load_ids[0], 0]
+                image_ref = primary_ref
+                for idx, next_id in enumerate(load_ids[1:]):
+                    batch_id = str(30 + idx)
+                    workflow[batch_id] = {
+                        "class_type": "ImageBatch",
+                        "inputs": {
+                            "image1": image_ref,
+                            "image2": [next_id, 0],
+                        },
+                    }
+                    image_ref = [batch_id, 0]
 
             use_regional_multi_people = (
                 multi_person_refs
-                and len(load_ids) >= 2
+                and len(subject_batch_refs) >= 2
                 and allow_ipadapter
                 and ipadapter_supports_mask
             )
 
             if use_regional_multi_people:
                 # N distinct people/characters (2..4):
-                # 1) Regional text conditioning (ConditioningSetAreaPercentage) locks each subject to its zone
-                # 2) Regional masked IP-Adapter transfers hair/outfit/vibe into each zone
-                # 3) Per-subject PuLID + FaceDetailer (after Hires) locks 100% pure face likeness per zone!
-                n_subj = min(len(load_ids), 4)
-                overlap_frac = 0.06 if n_subj == 2 else (0.04 if n_subj == 3 else 0.03)
-                band_frac = min(1.0, (1.0 / n_subj) + overlap_frac * 2)
-                band_w = max(64, int(round(width * band_frac)))
+                # 1) Center-framed regional text conditioning locks each subject comfortably inside frame
+                # 2) Regional masked IP-Adapter transfers multi-angle hair/outfit/vibe into each zone
+                # 3) Per-subject multi-angle PuLID + FaceDetailer (after Hires) locks pure 3D face likeness!
+                n_subj = min(len(subject_batch_refs), 4)
+                margin_frac = 0.07 if n_subj == 2 else 0.04
+                usable_frac = 1.0 - 2.0 * margin_frac
+                zone_frac = usable_frac / n_subj
+                overlap_frac = 0.04 if n_subj == 2 else 0.03
+                band_frac = min(usable_frac, zone_frac + overlap_frac * 2)
+                band_w = max(64, int(round(width * ((1.0 / n_subj) + overlap_frac * 2))))
                 band_w = min(width, band_w)
                 feather_px = max(24, int(round(width * (0.08 if n_subj == 2 else 0.055))))
 
-                # Regional text conditioning so subject i is ALWAYS drawn in zone i (never swapped!)
+                # Center-framed regional text conditioning (margins prevent subjects from being cut off at edges!)
                 subj_texts = list(subject_prompts or [])
                 for i in range(n_subj):
                     stxt = (
@@ -2603,10 +2646,11 @@ class ComfyClient:
                     enc_id = f"80{i}"
                     area_id = f"81{i}"
                     comb_id = f"82{i}"
-                    x_frac = 0.0 if n_subj == 1 else max(0.0, min(1.0 - band_frac, (1.0 - band_frac) * (i / (n_subj - 1))))
+                    x_frac = margin_frac + i * zone_frac - (overlap_frac if i > 0 else 0.0)
+                    x_frac = max(0.02, min(1.0 - band_frac - 0.02, x_frac))
                     workflow[enc_id] = {
                         "class_type": "CLIPTextEncode",
-                        "inputs": {"text": f"{stxt}, realistic photo, sharp focus", "clip": ["1", 1]},
+                        "inputs": {"text": f"{stxt}, clear unobstructed face, realistic photo, sharp focus", "clip": ["1", 1]},
                     }
                     subject_pos_refs.append([enc_id, 0])
                     workflow[area_id] = {
@@ -2614,10 +2658,10 @@ class ComfyClient:
                         "inputs": {
                             "conditioning": [enc_id, 0],
                             "width": round(band_frac, 3),
-                            "height": 1.0,
+                            "height": 0.90,
                             "x": round(x_frac, 3),
-                            "y": 0.0,
-                            "strength": 1.3,
+                            "y": 0.05,
+                            "strength": 1.05,
                         },
                     }
                     workflow[comb_id] = {
@@ -2683,13 +2727,13 @@ class ComfyClient:
                             "model": model_ref,
                             "ipadapter": ["14", 0],
                             "clip_vision": ["15", 0],
-                            "image": [load_ids[i], 0],
+                            "image": subject_batch_refs[i],
                             "attn_mask": [feath_id, 0],
-                            "weight": 0.48,
+                            "weight": 0.45,
                             "weight_type": "ease in-out",
                             "combine_embeds": "average",
                             "start_at": 0.0,
-                            "end_at": 0.65,
+                            "end_at": 0.60,
                             "embeds_scaling": "V only",
                         }
                     )
@@ -3030,20 +3074,20 @@ class ComfyClient:
                         "pulid": ["10", 0],
                         "eva_clip": ["11", 0],
                         "face_analysis": ["12", 0],
-                        "image": [load_ids[i], 0],
+                        "image": subject_batch_refs[i],
                         "method": "fidelity",
-                        "weight": 0.95,
+                        "weight": 0.98,
                         "start_at": 0.0,
                         "end_at": 1.0,
                     },
                 }
                 fd_inputs = _make_detailer_inputs(
-                    [crop_id, 0], "40", used_seed + 10 + i, 0.58, 2.4
+                    [crop_id, 0], "40", used_seed + 10 + i, 0.62, 2.8
                 )
                 fd_inputs["model"] = [pulid_id, 0]
                 if i < len(subject_pos_refs):
                     fd_inputs["positive"] = subject_pos_refs[i]
-                fd_inputs["steps"] = max(detail_steps or 18, 18)
+                fd_inputs["steps"] = max(detail_steps or 22, 22)
                 workflow[fd_id] = {
                     "class_type": "FaceDetailer",
                     "inputs": fd_inputs,
@@ -3208,12 +3252,12 @@ class ComfyClient:
         valid_refs = [p for p in ref_images if p and Path(p).is_file()]
         auto_people_names: list[str] = []
         auto_people_descs: list[str] = []
-        auto_ref_paths: list[str] = []
+        auto_people_ref_groups: list[list[str]] = []
         multi_person_refs = False
         prompt_for_translation = prompt
 
         # Smart prompt preprocessing: fix wrong keyboard layout & auto-find up to 4 people/characters
-        # Also supports mixed mode: 1 user photo + up to 3 internet people/characters in one scene!
+        # with up to 3 multi-angle portrait references per person!
         can_use_identity_nodes = (
             local_tier != 1
             and (status.pulid_available or status.instantid_available or status.ipadapter_available)
@@ -3232,8 +3276,12 @@ class ComfyClient:
                 )
                 prompt_for_translation = resolved.cleaned_prompt
                 for person in resolved.people:
-                    if person.ref_image_path and Path(person.ref_image_path).is_file():
-                        auto_ref_paths.append(person.ref_image_path)
+                    p_paths = [
+                        p for p in (person.ref_image_paths or ([person.ref_image_path] if person.ref_image_path else []))
+                        if p and Path(p).is_file()
+                    ]
+                    if p_paths:
+                        auto_people_ref_groups.append(p_paths[:3])
                         auto_people_names.append(person.canonical_en)
                         desc = (
                             f"{person.canonical_en}, {person.description_en}"
@@ -3251,19 +3299,31 @@ class ComfyClient:
         else:
             prompt_for_translation, _ = fix_keyboard_layout(prompt)
 
-        if valid_refs and auto_ref_paths:
-            # Mixed mode: user's attached photo + auto-found people/characters
-            effective_refs = (valid_refs[:1] + auto_ref_paths)[:4]
+        local_subject_groups: list[list[str]] = []
+        if valid_refs and auto_people_ref_groups:
+            # Mixed mode: user's attached photo + auto-found people/characters (multi-angle each)
+            local_subject_groups = ([valid_refs[:1]] + auto_people_ref_groups)[:4]
             subject_prompts = (["portrait of a person"] + auto_people_descs)[:4]
-            multi_person_refs = len(effective_refs) >= 2
+            multi_person_refs = len(local_subject_groups) >= 2
+            effective_refs = [p for grp in local_subject_groups for p in grp]
         elif valid_refs:
-            effective_refs = valid_refs
+            effective_refs = valid_refs[:4]
             subject_prompts = []
-        else:
-            effective_refs = auto_ref_paths[:4]
+        elif len(auto_people_ref_groups) >= 2:
+            local_subject_groups = auto_people_ref_groups[:4]
             subject_prompts = auto_people_descs[:4]
-            multi_person_refs = len(effective_refs) >= 2
+            multi_person_refs = True
+            effective_refs = [p for grp in local_subject_groups for p in grp]
+        elif len(auto_people_ref_groups) == 1:
+            # Single auto-found person: feed all 3 multi-angle portraits into PuLID + InstantID + IP-Adapter!
+            effective_refs = auto_people_ref_groups[0][:3]
+            subject_prompts = auto_people_descs[:1]
+        else:
+            effective_refs = []
+            subject_prompts = []
+
         uploaded_refs: list[str] = []
+        uploaded_subject_groups: list[list[str]] = []
         if effective_refs:
             if valid_refs and local_tier == 1:
                 raise ComfyError(
@@ -3276,14 +3336,25 @@ class ComfyClient:
                     "Запусти актуальный скрипт из раздела «Сервер» или «Локально»."
                 )
             if auto_people_names:
-                report(f"Загрузка найденных референсов ({', '.join(auto_people_names)})...")
+                report(f"Загрузка ракурсов ({', '.join(auto_people_names)} — {len(effective_refs)} фото)...")
             else:
                 report(f"Загрузка референсов ({min(len(effective_refs), 4)})...")
-            for ref_path in effective_refs[:4]:
-                check_cancel()
-                uploaded_refs.append(
-                    ComfyClient.upload_image(url, ref_path, cancel_event=cancel_event)
-                )
+            if local_subject_groups:
+                for grp in local_subject_groups:
+                    up_grp: list[str] = []
+                    for ref_path in grp[:3]:
+                        check_cancel()
+                        up_name = ComfyClient.upload_image(url, ref_path, cancel_event=cancel_event)
+                        up_grp.append(up_name)
+                        uploaded_refs.append(up_name)
+                    if up_grp:
+                        uploaded_subject_groups.append(up_grp)
+            else:
+                for ref_path in effective_refs[:4]:
+                    check_cancel()
+                    uploaded_refs.append(
+                        ComfyClient.upload_image(url, ref_path, cancel_event=cancel_event)
+                    )
 
         uploaded_base = ""
         if base_image_path and Path(base_image_path).is_file():
@@ -3323,7 +3394,9 @@ class ComfyClient:
                     f"{subject_labels[0]}, {subject_labels[1]}, {subject_labels[2]}, "
                     f"and {subject_labels[3]}. {effective_prompt}"
                 )
-        effective_prompt = _enhance_prompt_for_sdxl(effective_prompt)
+        effective_prompt = _enhance_prompt_for_sdxl(
+            effective_prompt, multi_subject=multi_person_refs
+        )
 
         check_cancel()
         report(
@@ -3351,6 +3424,7 @@ class ComfyClient:
             ipadapter_defaults=status.ipadapter_defaults,
             ipadapter_supports_mask=status.ipadapter_supports_mask,
             multi_person_refs=multi_person_refs,
+            subject_ref_groups=uploaded_subject_groups or None,
             subject_prompts=subject_prompts,
             instantid_file=(
                 status.instantid_file if status.instantid_available else ""
