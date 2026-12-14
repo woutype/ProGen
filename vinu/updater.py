@@ -50,7 +50,8 @@ def detect_install_mode() -> tuple[str, str]:
         exe_dir = Path(sys.executable).resolve().parent
         mode = "portable" if (exe_dir / "portable.flag").is_file() else "installed"
     else:
-        mode = "source"
+        src_root = Path(__file__).resolve().parent.parent
+        mode = "installed" if (src_root / "installed_deb.flag").is_file() else "source"
     return os_name, mode
 
 

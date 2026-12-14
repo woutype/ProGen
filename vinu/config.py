@@ -28,7 +28,14 @@ def get_app_data_root() -> Path:
             return Path(base) / "ProGen"
         xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
         return Path(xdg) / "ProGen"
-    return Path(__file__).resolve().parent.parent
+    src_root = Path(__file__).resolve().parent.parent
+    if (src_root / "installed_deb.flag").is_file() or not os.access(src_root, os.W_OK):
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            return Path(base) / "ProGen"
+        xdg = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+        return Path(xdg) / "ProGen"
+    return src_root
 
 
 RESOURCE_ROOT = get_resource_root()

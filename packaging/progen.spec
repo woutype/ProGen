@@ -44,6 +44,29 @@ a = Analysis(
     noarchive=False,
 )
 
+# On Linux, do NOT bundle distro-specific GTK3/GLib/C++/X11/typelib binaries from the build
+# host (e.g. Ubuntu 24.04) because they clash with host libwebkit2gtk-4.1.so on newer distros
+# (e.g. Ubuntu 26.04) with undefined GLib/GLIBCXX symbols.
+if sys.platform.startswith("linux"):
+    _SYSTEM_LIB_PREFIXES = (
+        "libglib-", "libgio-", "libgobject-", "libgmodule-", "libgirepository-",
+        "libgtk-", "libgdk-", "libgdk_pixbuf-", "libpango", "libcairo",
+        "libharfbuzz", "libatk-", "libepoxy", "libfontconfig", "libfreetype",
+        "libstdc++", "libgcc_s", "libsystemd", "libdbus", "libmount", "libselinux",
+        "libx11", "libxcb", "libxext", "libxrender", "libxrandr", "libxcursor",
+        "libxi", "libxfixes", "libxcomposite", "libxdamage", "libxinerama",
+        "libxau", "libxdmcp", "libxkbcommon", "libwayland", "libgnutls",
+        "libgcrypt", "libgpg-error", "libtasn1", "libcurl",
+    )
+    a.binaries = [
+        b for b in a.binaries
+        if not Path(b[0]).name.lower().startswith(_SYSTEM_LIB_PREFIXES)
+    ]
+    a.datas = [
+        d for d in a.datas
+        if not str(d[0]).startswith(("gi_typelibs/", "gio_modules/", "lib/gdk-pixbuf/"))
+    ]
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

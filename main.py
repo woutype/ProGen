@@ -2,11 +2,22 @@
 
 import sys
 import time
+import traceback
 import webbrowser
 
 from vinu.api import ViNuAPIServer, ViNuAppState
-from vinu.config import load_config
+from vinu.config import DATA_DIR, load_config
 from vinu.storage import ChatManager
+
+
+def _log_startup_error(tag: str, exc: BaseException) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(DATA_DIR / "launch.log", "a", encoding="utf-8") as fh:
+            fh.write(f"\n=== {tag} error ===\n")
+            fh.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    except OSError:
+        pass
 
 
 def _run_gtk(url: str, state: ViNuAppState) -> bool:
@@ -15,8 +26,11 @@ def _run_gtk(url: str, state: ViNuAppState) -> bool:
 
         gi.require_version("Gtk", "3.0")
         from gi.repository import Gtk  # noqa: E402
+        if not Gtk.init_check()[0]:
+            return False
         from vinu.window import ViNuWindow
-    except Exception:
+    except Exception as exc:
+        _log_startup_error("GTK", exc)
         return False
 
     _window = ViNuWindow(url, state)
