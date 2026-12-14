@@ -2632,11 +2632,11 @@ class ComfyClient:
                         "clip_vision": ["15", 0],
                         "image": [load_ids[0], 0],
                         "attn_mask": ["74", 0],
-                        "weight": 0.72,
+                        "weight": 0.82,
                         "weight_type": "linear",
                         "combine_embeds": "average",
                         "start_at": 0.0,
-                        "end_at": 0.85,
+                        "end_at": 0.92,
                         "embeds_scaling": "K+V",
                     }
                 )
@@ -2652,11 +2652,11 @@ class ComfyClient:
                         "clip_vision": ["15", 0],
                         "image": [load_ids[1], 0],
                         "attn_mask": ["75", 0],
-                        "weight": 0.72,
+                        "weight": 0.82,
                         "weight_type": "linear",
                         "combine_embeds": "average",
                         "start_at": 0.0,
-                        "end_at": 0.85,
+                        "end_at": 0.92,
                         "embeds_scaling": "K+V",
                     }
                 )
@@ -2944,6 +2944,7 @@ class ComfyClient:
             return fd_in
 
         if allow_face:
+            face_denoise = 0.25 if multi_person_refs else (0.30 if uploaded_refs else 0.40)
             workflow["40"] = {
                 "class_type": "UltralyticsDetectorProvider",
                 "inputs": {"model_name": face_detailer_model},
@@ -2951,7 +2952,7 @@ class ComfyClient:
             workflow["41"] = {
                 "class_type": "FaceDetailer",
                 "inputs": _make_detailer_inputs(
-                    final_image_ref, "40", used_seed + 1, 0.40, 2.5
+                    final_image_ref, "40", used_seed + 1, face_denoise, 2.5
                 ),
             }
             final_image_ref = ["41", 0]

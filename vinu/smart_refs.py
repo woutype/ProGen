@@ -24,6 +24,7 @@ from vinu.version import APP_VERSION
 AUTO_REFS_DIR = DATA_DIR / "auto_refs"
 _CACHE_TTL_SECONDS = 14 * 24 * 3600  # 14 days
 _MAX_CACHED_REFS = 80
+_CACHE_SCHEMA_VERSION = 2
 
 # Standard Russian ЙЦУКЕН <-> English QWERTY keyboard maps
 _RU_CHARS = "йцукенгшщзхъфывапролджэячсмитьбюЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ"
@@ -389,21 +390,71 @@ def _http_get_json(
         return {}
 
 
+def _russian_nominative_variants(phrase: str) -> list[str]:
+    """Generate Russian nominative-case candidates for inflected names (e.g. 'путином' -> 'путин')."""
+    words = phrase.split()
+    if not words or not any(re.search(r"[А-Яа-яЁё]", w) for w in words):
+        return []
+
+    def _stem_word(w: str) -> list[str]:
+        low = w.lower()
+        if len(low) < 5 or not re.fullmatch(r"[а-яё-]+", low):
+            return [w]
+        out: list[str] = []
+        # Instrumental / dative / genitive / prepositional endings for Russian names & surnames
+        rules = (
+            ("овым", "ов"), ("евым", "ев"), ("иным", "ин"), ("ским", "ский"), ("цким", "цкий"),
+            ("овой", "ова"), ("евой", "ева"), ("иной", "ина"), ("ской", "ская"),
+            ("овом", "ов"), ("евом", "ев"), ("ином", "ин"),
+            ("ом", ""), ("ем", ""), ("ём", ""), ("ым", ""), ("им", ""),
+            ("ой", "а"), ("ей", "я"), ("ою", "а"), ("ею", "я"),
+            ("ам", ""), ("ям", ""), ("ами", ""), ("ями", ""), ("ах", ""), ("ях", ""),
+            ("у", ""), ("ю", ""), ("а", ""), ("я", ""), ("е", ""), ("и", ""),
+        )
+        for suf, rep in rules:
+            if low.endswith(suf) and len(low) - len(suf) >= 3:
+                cand = w[: len(w) - len(suf)] + rep
+                if cand.lower() != low and cand not in out:
+                    out.append(cand)
+        return out or [w]
+
+    variants: list[str] = []
+    if len(words) == 1:
+        for v in _stem_word(words[0]):
+            if v.lower() != phrase.lower():
+                variants.append(v)
+    else:
+        stemmed_lists = [_stem_word(w)[:2] for w in words]
+        first_combo = " ".join(sl[0] for sl in stemmed_lists)
+        if first_combo.lower() != phrase.lower():
+            variants.append(first_combo)
+        # Also try stemming only the last word (e.g. "Слава Марлоу" / "Владимиром Путиным")
+        last_only = " ".join(words[:-1] + [stemmed_lists[-1][0]])
+        if last_only.lower() != phrase.lower() and last_only not in variants:
+            variants.append(last_only)
+    return variants[:3]
+
+
 def _search_wikidata_person(
     phrase: str,
     lang: str,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any] | None:
     """Resolve a candidate phrase via Wikidata to verify it is a person/character."""
-    search_langs = [lang, "en" if lang != "en" else "ru"]
+    queries_to_try: list[tuple[str, str]] = [(phrase, lang)]
+    if lang == "ru":
+        for norm_p in _russian_nominative_variants(phrase):
+            queries_to_try.append((norm_p, "ru"))
+    queries_to_try.append((phrase, "en" if lang != "en" else "ru"))
+
     qids: list[str] = []
     seen_q: set[str] = set()
 
-    for slang in search_langs:
+    for q_phrase, slang in queries_to_try:
         qs = urllib.parse.urlencode(
             {
                 "action": "wbsearchentities",
-                "search": phrase,
+                "search": q_phrase,
                 "language": slang,
                 "uselang": "en",
                 "type": "item",
@@ -554,15 +605,16 @@ def _wiki_pageimage_url(
 
 
 def _search_bing_portrait_urls(
-    query: str, cancel_event: threading.Event | None = None, limit: int = 5
+    query: str, cancel_event: threading.Event | None = None, limit: int = 6
 ) -> list[str]:
-    """Fallback image search via Bing Images async endpoint for portraits."""
+    """Search Bing Images using face-close-up filter for clean frontal headshots."""
     qs = urllib.parse.urlencode(
         {
-            "q": f"{query} portrait face photo",
+            "q": f'"{query}" close up face portrait',
             "first": 1,
-            "count": max(limit * 2, 10),
-            "qft": "+filterui:face-portrait+filterui:photo-photo",
+            "count": max(limit * 2, 12),
+            # face-face returns tight frontal headshots instead of concert/full-body shots
+            "qft": "+filterui:face-face+filterui:photo-photo",
         }
     )
     try:
@@ -591,7 +643,10 @@ def _search_bing_portrait_urls(
             if clean in seen:
                 continue
             low = clean.lower()
-            if any(bad in low for bad in (".svg", ".gif", "logo", "icon", "placeholder")):
+            if any(
+                bad in low
+                for bad in (".svg", ".gif", "logo", "icon", "placeholder", "concert", "stage")
+            ):
                 continue
             seen.add(clean)
             urls.append(clean)
@@ -602,24 +657,39 @@ def _search_bing_portrait_urls(
         return []
 
 
-def _skin_ratio_upper_center(rgb_img: Image.Image) -> float:
-    """Estimate fraction of human skin-tone pixels in the upper-center portrait region."""
+def _portrait_face_metrics(rgb_img: Image.Image) -> tuple[float, float, float, float]:
+    """Compute (skin_ratio, symmetry, dark_bg_ratio, dark_eye_ratio) on a 96x96 thumbnail."""
     small = rgb_img.resize((96, 96), Image.Resampling.BILINEAR)
     ycbcr = small.convert("YCbCr")
-    # Upper-center box (where a person's face typically sits in a portrait)
-    crop = ycbcr.crop((20, 8, 76, 68))
+    all_px = list(ycbcr.getdata())
+    dark_bg_ratio = sum(1 for y, _, _ in all_px if y < 22) / max(len(all_px), 1)
+
+    # Upper-center face oval region
+    crop = ycbcr.crop((22, 10, 74, 66))
     pixels = list(crop.getdata())
-    if not pixels:
-        return 0.0
-    skin = 0
-    for y, cb, cr in pixels:
-        if y > 45 and 77 <= cb <= 127 and 133 <= cr <= 173:
-            skin += 1
-    return skin / len(pixels)
+    skin = sum(
+        1 for y, cb, cr in pixels if y > 45 and 77 <= cb <= 127 and 133 <= cr <= 173
+    )
+    skin_ratio = skin / max(len(pixels), 1)
+
+    # Horizontal symmetry of luminance in upper-center face box (high for frontal, low for profile)
+    gray_crop = small.convert("L").crop((22, 12, 74, 64))
+    flipped = ImageOps.mirror(gray_crop)
+    g1 = list(gray_crop.getdata())
+    g2 = list(flipped.getdata())
+    mean_diff = sum(abs(a - b) for a, b in zip(g1, g2)) / max(len(g1), 1)
+    symmetry = max(0.0, 1.0 - (mean_diff / 80.0))
+
+    # Eye-band darkness check (penalizes dark sunglasses covering the eyes)
+    eye_band = small.convert("L").crop((26, 22, 70, 38))
+    eye_px = list(eye_band.getdata())
+    dark_eye_ratio = sum(1 for v in eye_px if v < 36) / max(len(eye_px), 1)
+
+    return skin_ratio, symmetry, dark_bg_ratio, dark_eye_ratio
 
 
 def _analyze_and_prepare_reference(raw_bytes: bytes) -> tuple[float, Image.Image] | None:
-    """Validate an image as a clean human portrait reference and compute a quality score."""
+    """Validate an image as a clean frontal human portrait reference and compute a quality score."""
     if not raw_bytes or len(raw_bytes) < 4000:
         return None
     try:
@@ -657,21 +727,30 @@ def _analyze_and_prepare_reference(raw_bytes: bytes) -> tuple[float, Image.Image
     if edge_mean < 2.5:
         return None
 
-    skin = _skin_ratio_upper_center(rgb)
+    skin, symmetry, dark_bg, dark_eye = _portrait_face_metrics(rgb)
     # Score components:
     # 1. Resolution (capped at 1024px)
-    res_score = min(1.0, min(w, h) / 640.0) * 2.0
+    res_score = min(1.0, min(w, h) / 640.0) * 1.8
     # 2. Portrait/square aspect preference (ideal ~0.75..1.05)
-    aspect_score = max(0.0, 1.5 - abs(ratio - 0.85) * 1.4)
-    # 3. Skin-tone presence in upper-center (sweet spot 0.12..0.60)
-    if 0.08 <= skin <= 0.68:
-        skin_score = 3.0 - abs(skin - 0.30) * 3.0
+    aspect_score = max(0.0, 1.4 - abs(ratio - 0.85) * 1.3)
+    # 3. Skin-tone presence in upper-center face box (sweet spot 0.14..0.62)
+    if 0.10 <= skin <= 0.68:
+        skin_score = 2.6 - abs(skin - 0.34) * 2.5
     else:
-        skin_score = 0.2
-    # 4. Sharpness bonus
-    sharp_score = min(1.5, edge_mean / 22.0)
+        skin_score = 0.1
+    # 4. Frontal face symmetry bonus (front-facing headshots have sym >= 0.68; profiles < 0.52)
+    sym_score = max(0.0, (symmetry - 0.50) * 8.0)
+    profile_penalty = max(0.0, (0.55 - symmetry) * 12.0)
+    # 5. Sharpness bonus
+    sharp_score = min(1.2, edge_mean / 22.0)
+    # 6. Penalties for dark live-concert shots and dark sunglasses
+    concert_penalty = max(0.0, (dark_bg - 0.16) * 6.0)
+    sunglass_penalty = max(0.0, (dark_eye - 0.25) * 5.0)
 
-    total_score = res_score + aspect_score + skin_score + sharp_score
+    total_score = (
+        res_score + aspect_score + skin_score + sym_score + sharp_score
+        - profile_penalty - concert_penalty - sunglass_penalty
+    )
 
     # Resize cleanly so max dimension <= 1024px for fast ComfyUI upload
     if max(w, h) > 1024:
@@ -709,19 +788,28 @@ def _fetch_best_portrait(
     canonical_en = entity["canonical_en"]
     img_path, meta_path = _cache_paths(qid)
 
-    # 1. Check fresh disk cache
+    # 1. Check fresh disk cache (must match current schema version)
     if img_path.is_file() and meta_path.is_file():
         try:
             age = time.time() - img_path.stat().st_mtime
-            if age < _CACHE_TTL_SECONDS and img_path.stat().st_size > 4000:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                age < _CACHE_TTL_SECONDS
+                and img_path.stat().st_size > 4000
+                and int(meta.get("schema", 1)) >= _CACHE_SCHEMA_VERSION
+            ):
                 return str(img_path), str(meta.get("source") or "cache")
         except Exception:
             pass
 
     candidate_urls: list[tuple[str, str]] = []  # (source, url)
 
-    # Source A: Wikimedia Commons P18 (direct high-res portrait)
+    # Source A: Bing frontal close-up face search (best for clean front-facing headshots without sunglasses/microphones)
+    bing_urls = _search_bing_portrait_urls(canonical_en, cancel_event=cancel_event, limit=5)
+    for u in bing_urls:
+        candidate_urls.append(("web_face", u))
+
+    # Source B: Wikimedia Commons P18 (kept as candidate, scored fairly against frontal headshots)
     p18 = entity.get("p18_filename") or ""
     if p18 and not p18.lower().endswith((".svg", ".gif", ".ogv", ".webm", ".pdf")):
         encoded = urllib.parse.quote(p18.replace(" ", "_"))
@@ -729,8 +817,8 @@ def _fetch_best_portrait(
             ("wikimedia", f"https://commons.wikimedia.org/wiki/Special:FilePath/{encoded}?width=900")
         )
 
-    # Source B: Wikipedia pageimages (enwiki / ruwiki)
-    if not candidate_urls:
+    # Source C: Wikipedia pageimages fallback if still sparse
+    if len(candidate_urls) < 2:
         for wlang, key in (("en", "enwiki"), ("ru", "ruwiki")):
             title = entity.get(key) or ""
             if title:
@@ -739,20 +827,14 @@ def _fetch_best_portrait(
                     candidate_urls.append((f"{wlang}wiki", url))
                     break
 
-    # Source C: Bing portrait search fallback (crucial when Wikipedia has no photo)
-    if len(candidate_urls) < 2:
-        bing_urls = _search_bing_portrait_urls(canonical_en, cancel_event=cancel_event, limit=4)
-        for u in bing_urls:
-            candidate_urls.append(("web", u))
-
     if not candidate_urls:
         return None
 
-    best_score = -1.0
+    best_score = -99.0
     best_img: Image.Image | None = None
-    best_source = "web"
+    best_source = "web_face"
 
-    for source, url in candidate_urls[:5]:
+    for source, url in candidate_urls[:6]:
         if cancel_event and cancel_event.is_set():
             return None
         try:
@@ -763,15 +845,14 @@ def _fetch_best_portrait(
             if not analyzed:
                 continue
             score, rgb_img = analyzed
-            # Slight bonus for verified Wikimedia portrait
-            if source in ("wikimedia", "enwiki", "ruwiki"):
-                score += 0.65
+            if source == "web_face":
+                score += 1.2
             if score > best_score:
                 best_score = score
                 best_img = rgb_img
                 best_source = source
-            # If Wikimedia portrait already scored very high, stop early for speed
-            if source in ("wikimedia", "enwiki", "ruwiki") and score >= 5.2:
+            # Stop early only when a Bing frontal headshot scores exceptionally high
+            if source == "web_face" and score >= 7.8:
                 break
         except Exception:
             continue
@@ -785,6 +866,7 @@ def _fetch_best_portrait(
         meta_path.write_text(
             json.dumps(
                 {
+                    "schema": _CACHE_SCHEMA_VERSION,
                     "qid": qid,
                     "canonical_en": canonical_en,
                     "source": best_source,
