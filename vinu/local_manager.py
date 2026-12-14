@@ -285,8 +285,25 @@ class LocalManager:
         self._known_totals: dict[str, int] = {}
         self._stop_mode: str = ""  # "" | "pause" | "stop" | "delete"
         self._stop_event = threading.Event()
+        self._active_conn: http.client.HTTPConnection | None = None
         self._worker: threading.Thread | None = None
         self._load_persisted_state()
+
+    def _abort_active_connection(self) -> None:
+        """Immediately close the active HTTP socket so blocked reads unblock in milliseconds."""
+        with self._lock:
+            conn = self._active_conn
+            self._active_conn = None
+        if conn is not None:
+            try:
+                if conn.sock is not None:
+                    try:
+                        conn.sock.shutdown(2)
+                    except OSError:
+                        pass
+                conn.close()
+            except Exception:
+                pass
 
     def _root(self) -> Path:
         return Path(self.config.local_dir)
@@ -505,29 +522,52 @@ class LocalManager:
                 self._state = "paused"
             self._speed_bps = 0.0
             self._save_persisted_state()
+        self._abort_active_connection()
         return self.get_status()
 
     def stop(self) -> dict[str, Any]:
+        worker: threading.Thread | None = None
         with self._lock:
             if self._worker and self._worker.is_alive():
                 self._stop_mode = "stop"
                 self._stop_event.set()
+                worker = self._worker
             elif self._state in ("downloading", "paused"):
                 self._state = "stopped"
             self._speed_bps = 0.0
+        self._abort_active_connection()
+        if worker is not None:
+            worker.join(timeout=2.0)
+        with self._lock:
+            if self._state == "downloading":
+                self._state = "stopped"
             self._save_persisted_state()
         return self.get_status()
 
+    def _remove_path_with_retry(self, path: Path) -> None:
+        for _ in range(5):
+            if not path.exists():
+                return
+            try:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+                return
+            except OSError:
+                time.sleep(0.12)
+
     def cancel_and_delete(self, file_id: str | None = None) -> dict[str, Any]:
-        """Stop active download and delete downloaded/partial files (all or one asset)."""
+        """Stop active download immediately and delete all downloaded/partial files (all or one asset)."""
         worker: threading.Thread | None = None
         with self._lock:
             if self._worker and self._worker.is_alive():
                 self._stop_mode = "delete"
                 self._stop_event.set()
                 worker = self._worker
+        self._abort_active_connection()
         if worker is not None:
-            worker.join(timeout=3.0)
+            worker.join(timeout=5.0)
 
         with self._lock:
             targets = (
@@ -538,14 +578,28 @@ class LocalManager:
             for asset in targets:
                 final_path, part_path, extract_path = self._asset_paths(asset)
                 for p in (part_path, final_path):
-                    if p.is_file():
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
+                    if p.exists():
+                        self._remove_path_with_retry(p)
                 if extract_path is not None and extract_path.exists():
-                    shutil.rmtree(extract_path, ignore_errors=True)
+                    self._remove_path_with_retry(extract_path)
                 self._known_totals.pop(asset.id, None)
+
+            if file_id is None:
+                models_root = self._root() / "models"
+                if models_root.is_dir():
+                    for part in models_root.rglob("*.part"):
+                        self._remove_path_with_retry(part)
+                    # Clean up empty model subdirectories bottom-up
+                    for sub in sorted(models_root.rglob("*"), reverse=True):
+                        if sub.is_dir():
+                            try:
+                                sub.rmdir()
+                            except OSError:
+                                pass
+                    try:
+                        models_root.rmdir()
+                    except OSError:
+                        pass
 
             self._error = ""
             self._speed_bps = 0.0
@@ -619,12 +673,18 @@ class LocalManager:
                 self._save_persisted_state()
 
     def _download_asset(self, asset: ModelAsset) -> None:
+        if self._stop_event.is_set():
+            return
         final_path, part_path, extract_path = self._asset_paths(asset)
         final_path.parent.mkdir(parents=True, exist_ok=True)
 
         offset = part_path.stat().st_size if part_path.is_file() else 0
         conn, resp = _open_stream(asset.url, offset=offset)
+        with self._lock:
+            self._active_conn = conn
         try:
+            if self._stop_event.is_set():
+                return
             if resp.status == 416:
                 # Already fully downloaded on disk
                 pass
@@ -647,6 +707,9 @@ class LocalManager:
             else:
                 raise OSError(f"HTTP {resp.status} при скачивании {asset.name}")
         finally:
+            with self._lock:
+                if self._active_conn is conn:
+                    self._active_conn = None
             try:
                 conn.close()
             except Exception:
@@ -674,12 +737,19 @@ class LocalManager:
     def _stream_to_file(
         self, resp: http.client.HTTPResponse, part_path: Path, mode: str
     ) -> None:
+        if self._stop_event.is_set():
+            return
         chunk_size = 256 * 1024
         window_bytes = 0
         window_t0 = time.monotonic()
         with open(part_path, mode) as fh:
             while not self._stop_event.is_set():
-                chunk = resp.read(chunk_size)
+                try:
+                    chunk = resp.read(chunk_size)
+                except OSError:
+                    if self._stop_event.is_set():
+                        return
+                    raise
                 if not chunk:
                     break
                 fh.write(chunk)

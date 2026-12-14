@@ -11,6 +11,10 @@ build/
 dist/
 *.egg-info/
 release/
+_internal/
+ProGen
+ProGen.exe
+portable.flag
 
 # Local user data, generated images, and downloaded AI models
 data/
