@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ProGen
+Comment=Generation Pro — генерация и редактирование изображений (FLUX / SDXL / SD 1.5 + PuLID + InstantID)
+Exec=/home/woutype/Documents/CODING/ViNu/start_vinu.sh
+Path=/home/woutype/Documents/CODING/ViNu
+Icon=/home/woutype/Documents/CODING/ViNu/vinu/web/icon.svg
+Terminal=false
+Categories=Graphics;
+StartupNotify=true

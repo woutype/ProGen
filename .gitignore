@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build & packaging outputs
+build/
+dist/
+*.egg-info/
+release/
+
+# Local user data, generated images, and downloaded AI models
+data/
+results/
+local_comfy/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

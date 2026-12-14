@@ -1,0 +1,801 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="emerald">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ProGen</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div id="app-shell">
+    <!-- Sweek-style Collapsible Left Sidebar (192px expanded / 69px collapsed) -->
+    <aside id="sidebar" class="expanded">
+      <div class="sidebar-head drag-region">
+        <button class="sidebar-toggle" id="btn-sidebar-toggle" title="Свернуть меню" aria-label="Свернуть меню">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"/>
+            <line x1="4" y1="12" x2="20" y2="12"/>
+            <line x1="4" y1="17" x2="20" y2="17"/>
+          </svg>
+        </button>
+
+        <div class="sidebar-brand">
+          <div class="brand-badge">
+            <img src="/assets/icon.svg" alt="ProGen" width="24" height="24" style="display:block;border-radius:6px;" />
+          </div>
+          <span class="brand-name">ProGen</span>
+        </div>
+      </div>
+
+      <!-- Exact 44px slots + 8px gap = 52px stride -->
+      <nav class="nav-list" id="nav-list">
+        <div class="nav-slider" id="nav-slider" aria-hidden="true">
+          <span class="nav-slider-bar"></span>
+        </div>
+
+        <button class="nav-item active" data-page="chat" data-idx="0" title="Чат">
+          <span class="nav-icon-slot">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 14.5a2.5 2.5 0 0 1-2.5 2.5H8l-4.5 4V5.5A2.5 2.5 0 0 1 6 3h12.5A2.5 2.5 0 0 1 21 5.5z"/>
+              <path d="M12 7.5v3M10.5 9h3"/>
+            </svg>
+          </span>
+          <span class="nav-label">Чат</span>
+        </button>
+
+        <button class="nav-item" data-page="server" data-idx="1" title="Сервер">
+          <span class="nav-icon-slot">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3.5" width="18" height="6.5" rx="2.2"/>
+              <rect x="3" y="14" width="18" height="6.5" rx="2.2"/>
+              <circle cx="7" cy="6.75" r="0.9" fill="currentColor" stroke="none"/>
+              <circle cx="7" cy="17.25" r="0.9" fill="currentColor" stroke="none"/>
+              <path d="M11.5 6.75h5.5M11.5 17.25h5.5"/>
+            </svg>
+          </span>
+          <span class="nav-label">Сервер</span>
+        </button>
+
+        <button class="nav-item" data-page="local" data-idx="2" title="Локально">
+          <span class="nav-icon-slot">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="12" rx="2.5"/>
+              <path d="M8 20h8M12 16v4"/>
+            </svg>
+          </span>
+          <span class="nav-label">Локально</span>
+        </button>
+
+        <button class="nav-item" data-page="settings" data-idx="3" title="Настройки">
+          <span class="nav-icon-slot">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="4" y1="7" x2="20" y2="7"/>
+              <line x1="4" y1="12" x2="20" y2="12"/>
+              <line x1="4" y1="17" x2="20" y2="17"/>
+              <circle cx="9" cy="7" r="2" fill="var(--bg-shell)" stroke="currentColor"/>
+              <circle cx="15" cy="12" r="2" fill="var(--bg-shell)" stroke="currentColor"/>
+              <circle cx="11" cy="17" r="2" fill="var(--bg-shell)" stroke="currentColor"/>
+            </svg>
+          </span>
+          <span class="nav-label">Настройки</span>
+        </button>
+
+        <button class="nav-item" data-page="about" data-idx="4" title="Сведения" id="nav-about">
+          <span class="nav-icon-slot">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 16v-4"/>
+              <circle cx="12" cy="8.2" r="0.8" fill="currentColor" stroke="none"/>
+            </svg>
+            <span class="nav-update-dot hidden" id="nav-update-dot"></span>
+          </span>
+          <span class="nav-label">Сведения</span>
+        </button>
+      </nav>
+
+      <!-- Bottom status card (exact 44px height, 42x42 centered dot slot when collapsed) -->
+      <div class="sidebar-foot">
+        <button class="status-pill" id="sidebar-status-pill" title="Сервер офлайн">
+          <span class="status-dot-slot">
+            <span class="status-dot-wrap">
+              <span class="status-ping" id="sidebar-ping-ring"></span>
+              <span class="status-dot" id="sidebar-dot"></span>
+            </span>
+          </span>
+          <span class="status-label" id="sidebar-status-text">Офлайн</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Right Main Area -->
+    <div id="workspace-col">
+      <!-- Sweek-style TitleBar (52px tall, px-6, title + subtitle left, circular controls right) -->
+      <header id="topbar" class="drag-region">
+        <div class="topbar-meta" id="topbar-meta">
+          <h1 id="topbar-title">Чат</h1>
+          <span class="topbar-sub" id="topbar-sub">chat1 • results/chat1</span>
+        </div>
+
+        <div class="win-controls">
+          <button class="win-btn" id="btn-min" title="Свернуть" aria-label="Свернуть">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
+          <button class="win-btn" id="btn-max" title="Развернуть" aria-label="Развернуть">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+          </button>
+          <button class="win-btn win-close" id="btn-close" title="Закрыть" aria-label="Закрыть">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Pages Container -->
+      <main id="content">
+        <!-- PAGE 1: CHAT -->
+        <section class="page active" id="page-chat">
+          <div class="chat-bento" id="chat-bento">
+            <!-- Main Chat Glass Card -->
+            <div class="glass-card chat-card">
+              <div class="card-spotlight"></div>
+              <div class="chat-card-bar">
+                <div class="chat-pill-badge" id="chat-active-badge">
+                  <span class="badge-dot"></span>
+                  <span id="chat-active-name">chat1</span>
+                </div>
+                <button class="ghost-btn compact-btn" id="btn-toggle-history">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="4"/>
+                    <line x1="15" y1="3" x2="15" y2="21"/>
+                  </svg>
+                  <span>История</span>
+                </button>
+              </div>
+
+              <div class="chat-feed" id="chat-feed"></div>
+
+              <div class="composer-box">
+                <div class="ref-chips-row hidden" id="ref-chips-row"></div>
+                <textarea id="prompt-input" rows="2" placeholder="Опиши промпт... (Enter — отправить, Shift+Enter — перенос)"></textarea>
+                <div class="composer-toolbar">
+                  <div class="toolbar-left">
+                    <button class="ghost-btn compact-btn" id="btn-add-photo">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12v5a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4V7a4 4 0 0 1 4-4h5"/>
+                        <circle cx="8.5" cy="9" r="1.5"/>
+                        <path d="M21 15l-4.5-4.5L7 20"/>
+                        <path d="M17 3v6M14 6h6"/>
+                      </svg>
+                      <span>Фото</span>
+                    </button>
+
+                    <div class="seg-group" id="aspect-seg" title="Соотношение сторон">
+                      <span class="seg-slider"></span>
+                      <button class="seg-btn active" data-val="3:4">3:4</button>
+                      <button class="seg-btn" data-val="1:1">1:1</button>
+                      <button class="seg-btn" data-val="16:9">16:9</button>
+                      <button class="seg-btn" data-val="Исх." title="Сохранить исходные пропорции фото-референса">Исх.</button>
+                    </div>
+
+                    <div class="seg-group" id="quality-seg" title="Качество генерации">
+                      <span class="seg-slider"></span>
+                      <button class="seg-btn" data-val="Быстро" title="Простые запросы, 1 проход">Быстро</button>
+                      <button class="seg-btn" data-val="Среднее" title="Баланс скорости и качества + FaceDetailer">Среднее</button>
+                      <button class="seg-btn active" data-val="Макс" title="Максимум: PAG + Hires Fix + Face & Hand Detailer">Макс</button>
+                    </div>
+                  </div>
+                  <button class="primary-btn send-btn" id="btn-send" title="Сгенерировать">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="12" y1="19" x2="12" y2="5"/>
+                      <polyline points="6 11 12 5 18 11"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Collapsible Right History Glass Card -->
+            <aside class="glass-card history-card" id="history-panel">
+              <div class="history-inner">
+                <div class="history-head">
+                  <span class="section-label">ИСТОРИЯ ЧАТОВ</span>
+                  <button class="ghost-btn new-chat-btn" id="btn-new-chat">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                      <line x1="12" y1="5" x2="12" y2="19"/>
+                      <line x1="5" y1="12" x2="19" y2="12"/>
+                    </svg>
+                    <span>Новый чат</span>
+                  </button>
+                </div>
+                <div class="history-list" id="history-list"></div>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- PAGE 2: SERVER -->
+        <section class="page" id="page-server">
+          <div class="page-scroll">
+            <div class="glass-card panel-card">
+              <div class="card-head">
+                <div class="card-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                    <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+                  </svg>
+                </div>
+                <span class="section-label">ПОДКЛЮЧЕНИЕ К KAGGLE GPU</span>
+              </div>
+              <p class="muted-text">Вставь временную ссылку туннеля cloudflared из запущенного ноутбука Kaggle.</p>
+              <div class="input-row">
+                <input type="text" class="text-input" id="server-url-input" placeholder="https://example-123.trycloudflare.com" />
+                <button class="primary-btn" id="btn-check-server">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                  </svg>
+                  <span>Проверить</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="two-col-grid">
+              <div class="glass-card panel-card">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="9"/>
+                      <path d="M12 7v5l3 2"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">СТАТУС СЕРВЕРА</span>
+                </div>
+                <div class="stat-big">
+                  <span class="status-dot" id="server-card-dot"></span>
+                  <span id="server-card-state">Офлайн</span>
+                </div>
+                <div class="stat-rows">
+                  <div class="stat-row"><span>Пинг</span><strong id="server-ping">—</strong></div>
+                  <div class="stat-row"><span>Очередь</span><strong id="server-queue">0 задач</strong></div>
+                </div>
+                <p class="muted-text small-note" id="server-error"></p>
+              </div>
+
+              <div class="glass-card panel-card">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="4" y="4" width="16" height="16" rx="3"/>
+                      <rect x="9" y="9" width="6" height="6" rx="1"/>
+                      <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">ЖЕЛЕЗО И МОДЕЛЬ</span>
+                </div>
+                <div class="stat-rows">
+                  <div class="stat-row"><span>Видеокарта</span><strong id="server-gpu">—</strong></div>
+                  <div class="stat-row"><span>Модель</span><strong id="server-model">SDXL (RealVisXL 5.0)</strong></div>
+                  <div class="stat-row"><span>Лицо</span><strong id="server-face">—</strong></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="glass-card panel-card row-actions-card">
+              <div class="card-col-info">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="16 18 22 12 16 6"/>
+                      <polyline points="8 6 2 12 8 18"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">ЗАПУСК НА KAGGLE (MAX ≤ 19 ГБ)</span>
+                </div>
+                <p class="muted-text">Оптимизированный скрипт максимального качества в пределах 19 ГБ: RealVisXL 5.0, PuLID + InstantID, IP-Adapter Plus, Detail LoRA, 4x NMKD-Siax, Face/Hand Detailer + SAM.</p>
+              </div>
+              <div class="btn-group">
+                <button class="ghost-btn" id="btn-kaggle-guide">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9"/>
+                    <path d="M12 16v-4M12 8h.01"/>
+                  </svg>
+                  <span>Инструкция</span>
+                </button>
+                <button class="ghost-btn" id="btn-copy-script">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="9" y="9" width="11" height="11" rx="2.5"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span>Скопировать скрипт</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 3: LOCAL -->
+        <section class="page" id="page-local">
+          <div class="page-scroll">
+            <div class="glass-card panel-card row-actions-card">
+              <div class="card-col-info">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="4" width="18" height="12" rx="2.5"/>
+                      <path d="M8 20h8M12 16v4"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">РЕЖИМ ГЕНЕРАЦИИ</span>
+                </div>
+                <p class="muted-text">Выбери, где выполнять генерацию: на удалённом сервере или локально на этом ПК (<code>127.0.0.1:8188</code>).</p>
+              </div>
+              <div class="local-mode-actions">
+                <div class="seg-group" id="backend-mode-seg">
+                  <span class="seg-slider"></span>
+                  <button class="seg-btn active" data-val="server">Через сервер</button>
+                  <button class="seg-btn" data-val="local">Локально</button>
+                </div>
+                <button class="ghost-btn compact-btn" id="btn-check-local">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                  </svg>
+                  <span>Проверить</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="glass-card panel-card">
+              <div class="local-dl-head">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="4" y1="7" x2="20" y2="7"/>
+                      <line x1="4" y1="12" x2="20" y2="12"/>
+                      <line x1="4" y1="17" x2="20" y2="17"/>
+                      <circle cx="9" cy="7" r="2" fill="var(--bg-shell)" stroke="currentColor"/>
+                      <circle cx="15" cy="12" r="2" fill="var(--bg-shell)" stroke="currentColor"/>
+                      <circle cx="11" cy="17" r="2" fill="var(--bg-shell)" stroke="currentColor"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">УРОВЕНЬ КАЧЕСТВА И МОДЕЛЕЙ</span>
+                </div>
+                <span class="local-tier-badge" id="local-tier-badge">Уровень 3 • Средний</span>
+              </div>
+
+              <div class="tier-slider-wrap">
+                <input
+                  type="range"
+                  id="local-tier-slider"
+                  class="tier-slider"
+                  min="1"
+                  max="5"
+                  step="1"
+                  value="3"
+                  aria-label="Уровень качества локальных моделей"
+                />
+                <div class="tier-ticks" id="local-tier-ticks">
+                  <button type="button" class="tier-tick" data-tier="1">Минимум</button>
+                  <button type="button" class="tier-tick" data-tier="2">Базовый</button>
+                  <button type="button" class="tier-tick active" data-tier="3">Средний</button>
+                  <button type="button" class="tier-tick" data-tier="4">Высокий</button>
+                  <button type="button" class="tier-tick" data-tier="5">Максимум</button>
+                </div>
+              </div>
+
+              <div class="tier-summary-box">
+                <p class="muted-text" id="local-tier-desc">Оптимальный баланс: Add-Detail LoRA, нейросетевой апскейлер 4x NMKD-Siax, FaceDetailer и PAG.</p>
+                <div class="tier-meta-row">
+                  <span class="tier-meta-chip" id="local-tier-size">~9.30 GB</span>
+                  <span class="tier-meta-chip" id="local-tier-vram">от 8–10 GB VRAM</span>
+                  <span class="tier-meta-chip" id="local-tier-count">8 файлов</span>
+                </div>
+                <div class="tier-features-row" id="local-tier-features"></div>
+              </div>
+            </div>
+
+            <div class="glass-card panel-card">
+              <div class="card-head">
+                <div class="card-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                  </svg>
+                </div>
+                <span class="section-label">ПАПКА ДЛЯ МОДЕЛЕЙ И COMFYUI</span>
+              </div>
+              <p class="muted-text">Укажи любую папку — модели будут скачиваться сюда и подтягиваться отсюда автоматически (если файлы уже есть на диске, повторно скачиваться не будут).</p>
+              <div class="input-row">
+                <input type="text" class="text-input" id="local-dir-input" placeholder="Путь к папке с моделями (Enter — применить)" />
+                <button class="ghost-btn" id="btn-apply-local-folder" title="Применить введённый путь и проверить наличие моделей">
+                  <span>Применить</span>
+                </button>
+                <button class="ghost-btn" id="btn-pick-local-folder">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                  </svg>
+                  <span>Выбрать</span>
+                </button>
+                <button class="ghost-btn" id="btn-open-local-folder">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+                    <polyline points="15 3 21 3 21 9"/>
+                    <line x1="10" y1="14" x2="21" y2="3"/>
+                  </svg>
+                  <span>Открыть</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="glass-card panel-card">
+              <div class="local-dl-head">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                      <polyline points="7 10 12 15 17 10"/>
+                      <line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">ФАЙЛЫ ДЛЯ ЛОКАЛЬНОЙ ГЕНЕРАЦИИ</span>
+                </div>
+                <strong class="local-pct" id="local-dl-percent">0%</strong>
+              </div>
+
+              <div class="local-taskbar-track">
+                <div class="local-taskbar-fill" id="local-dl-bar" style="width: 0%;"></div>
+              </div>
+
+              <div class="local-dl-meta">
+                <span class="muted-text" id="local-dl-status-text">Готово к скачиванию (~11.3 GB)</span>
+                <span class="local-dl-stats" id="local-dl-bytes">0 B / 0 B</span>
+              </div>
+
+              <p class="muted-text small-note local-dl-error hidden" id="local-dl-error"></p>
+
+              <div class="local-dl-controls">
+                <button class="primary-btn" id="btn-local-start">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                    <polyline points="7 10 12 15 17 10"/>
+                    <line x1="12" y1="15" x2="12" y2="3"/>
+                  </svg>
+                  <span id="btn-local-start-label">Скачать нужные файлы</span>
+                </button>
+                <button class="ghost-btn hidden" id="btn-local-pause">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <line x1="9" y1="5" x2="9" y2="19"/>
+                    <line x1="15" y1="5" x2="15" y2="19"/>
+                  </svg>
+                  <span>Пауза</span>
+                </button>
+                <button class="ghost-btn hidden" id="btn-local-stop">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                    <rect x="5" y="5" width="14" height="14" rx="2.5"/>
+                  </svg>
+                  <span>Стоп</span>
+                </button>
+                <button class="ghost-btn hidden" id="btn-local-prune" title="Удалить модели, которые не нужны для выбранного уровня">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="3 6 5 6 21 6"/>
+                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                  </svg>
+                  <span id="btn-local-prune-label">Очистить лишние</span>
+                </button>
+                <button class="danger-btn local-del-btn hidden" id="btn-local-delete" title="Остановить и удалить скачанные файлы">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+                    <line x1="18" y1="6" x2="6" y2="18"/>
+                    <line x1="6" y1="6" x2="18" y2="18"/>
+                  </svg>
+                  <span>Удалить скачанное</span>
+                </button>
+              </div>
+
+              <div class="local-files-list" id="local-files-list"></div>
+            </div>
+
+            <div class="glass-card panel-card row-actions-card">
+              <div class="card-col-info">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="9"/>
+                      <path d="M12 16v-4M12 8h.01"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">ИНСТРУКЦИЯ ПО ЛОКАЛЬНОМУ ЗАПУСКУ</span>
+                </div>
+                <p class="muted-text">Как развернуть ComfyUI на своём ПК и подключить его к ProGen.</p>
+              </div>
+              <div class="btn-group">
+                <button class="ghost-btn" id="btn-local-guide">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9"/>
+                    <path d="M12 16v-4M12 8h.01"/>
+                  </svg>
+                  <span>Инструкция</span>
+                </button>
+                <button class="ghost-btn" id="btn-copy-local-script">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="9" y="9" width="11" height="11" rx="2.5"/>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                  </svg>
+                  <span>Скопировать скрипт</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 4: SETTINGS -->
+        <section class="page" id="page-settings">
+          <div class="page-scroll">
+            <div class="glass-card panel-card">
+              <div class="card-head">
+                <div class="card-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                  </svg>
+                </div>
+                <span class="section-label">СОХРАНЕНИЕ РЕЗУЛЬТАТОВ</span>
+              </div>
+              <p class="muted-text">Структура сохранения: &lt;папка&gt;/&lt;название_чата&gt;/</p>
+              <div class="input-row">
+                <input type="text" class="text-input" id="results-dir-input" readonly />
+                <button class="ghost-btn" id="btn-pick-folder">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                  </svg>
+                  <span>Выбрать</span>
+                </button>
+                <button class="ghost-btn" id="btn-open-folder">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+                    <polyline points="15 3 21 3 21 9"/>
+                    <line x1="10" y1="14" x2="21" y2="3"/>
+                  </svg>
+                  <span>Открыть</span>
+                </button>
+              </div>
+              <div class="setting-toggle-row">
+                <span>Автосохранение всех генераций</span>
+                <label class="switch">
+                  <input type="checkbox" id="toggle-autosave" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="glass-card panel-card">
+              <div class="card-head">
+                <div class="card-icon">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9"/>
+                    <circle cx="9.5" cy="10" r="1" fill="currentColor" stroke="none"/>
+                    <circle cx="14.5" cy="10" r="1" fill="currentColor" stroke="none"/>
+                    <circle cx="12" cy="14.5" r="1" fill="currentColor" stroke="none"/>
+                  </svg>
+                </div>
+                <span class="section-label">ВНЕШНИЙ ВИД</span>
+              </div>
+              <p class="muted-text">Цветовой акцент интерфейса и фонового свечения:</p>
+              <div class="theme-pills" id="theme-pills">
+                <span class="theme-slider"></span>
+                <button class="theme-pill" data-accent="emerald">
+                  <span class="swatch swatch-emerald"></span> Изумруд
+                </button>
+                <button class="theme-pill" data-accent="cobalt">
+                  <span class="swatch swatch-cobalt"></span> Кобальт
+                </button>
+                <button class="theme-pill" data-accent="coral">
+                  <span class="swatch swatch-coral"></span> Коралл
+                </button>
+              </div>
+            </div>
+
+            <div class="glass-card panel-card row-actions-card">
+              <div class="card-col-info">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <ellipse cx="12" cy="5" rx="8" ry="3"/>
+                      <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/>
+                      <path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">ДАННЫЕ И КЭШ</span>
+                </div>
+                <p class="muted-text" id="history-size-label">Локальная история чатов: 0.00 MB</p>
+              </div>
+              <button class="danger-btn" id="btn-clear-history">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="3 6 5 6 21 6"/>
+                  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                  <path d="M10 11v6M14 11v6"/>
+                </svg>
+                <span>Очистить историю</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 5: ABOUT / UPDATES -->
+        <section class="page" id="page-about">
+          <div class="page-scroll">
+            <div class="glass-card panel-card about-hero-card">
+              <img class="about-app-icon" src="/assets/icon.svg" alt="ProGen" width="76" height="76" />
+              <div class="about-hero-info">
+                <div class="about-title-row">
+                  <h2 class="about-app-title">ProGen</h2>
+                  <span class="local-tier-badge" id="about-version-badge">v1.0.0</span>
+                </div>
+                <p class="muted-text">Generation Pro — кроссплатформенная студия генерации и редактирования изображений (FLUX / SDXL / SD 1.5 + PuLID + InstantID).</p>
+                <div class="tier-meta-row">
+                  <span class="tier-meta-chip" id="about-env-chip">Linux • Source</span>
+                  <span class="tier-meta-chip" id="about-repo-chip">github.com/woutype/ProGen</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="glass-card panel-card">
+              <div class="local-dl-head">
+                <div class="card-head">
+                  <div class="card-icon">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="23 4 23 10 17 10"/>
+                      <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                    </svg>
+                  </div>
+                  <span class="section-label">ОБНОВЛЕНИЯ ПРИЛОЖЕНИЯ</span>
+                </div>
+                <strong class="local-pct" id="updater-percent"></strong>
+              </div>
+
+              <p class="muted-text" id="updater-status-text">Обновления проверяются автоматически при каждом запуске ProGen.</p>
+
+              <div class="local-taskbar-track hidden" id="updater-track">
+                <div class="local-taskbar-fill" id="updater-bar" style="width: 0%;"></div>
+              </div>
+
+              <div class="local-dl-meta hidden" id="updater-meta">
+                <span class="muted-text" id="updater-asset-name"></span>
+                <span class="local-dl-stats" id="updater-bytes"></span>
+              </div>
+
+              <p class="muted-text small-note local-dl-error hidden" id="updater-error"></p>
+
+              <div class="local-dl-controls">
+                <button class="ghost-btn" id="btn-check-updates">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="23 4 23 10 17 10"/>
+                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                  </svg>
+                  <span>Проверить обновления</span>
+                </button>
+                <button class="primary-btn hidden" id="btn-download-update">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                    <polyline points="7 10 12 15 17 10"/>
+                    <line x1="12" y1="15" x2="12" y2="3"/>
+                  </svg>
+                  <span>Скачать обновление</span>
+                </button>
+                <button class="primary-btn hidden" id="btn-restart-update">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+                    <polyline points="3 3 3 8 8 8"/>
+                  </svg>
+                  <span>Перезагрузить приложение</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Lightbox Preview Modal -->
+    <div class="modal-backdrop" id="lightbox-modal">
+      <div class="lightbox-content">
+        <button class="lightbox-close" id="lightbox-close" aria-label="Закрыть">&times;</button>
+        <img id="lightbox-img" src="" alt="Preview" />
+      </div>
+    </div>
+
+    <!-- Rename Chat Modal -->
+    <div class="modal-backdrop" id="rename-modal">
+      <div class="glass-sheet modal-box">
+        <h3>Переименовать чат</h3>
+        <input type="text" class="text-input" id="rename-input" placeholder="Название чата" />
+        <div class="modal-actions">
+          <button class="ghost-btn" id="rename-cancel">Отмена</button>
+          <button class="primary-btn" id="rename-save">Сохранить</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Kaggle Guide Modal -->
+    <div class="modal-backdrop" id="guide-modal">
+      <div class="glass-sheet modal-box">
+        <h3>Как подключить Kaggle GPU к ProGen</h3>
+        <p class="muted-text guide-steps">
+          1. Создай Notebook на Kaggle (Accelerator: GPU P100 или T4 x2, Internet: On).<br><br>
+          2. Вставь скопированный скрипт ProGen Ultra (≤ 19 ГБ): он сам скачает максимальный стек моделей с контролем диска, вынесет кэши и рендеры в <code>/tmp</code> и поднимет туннель (~4–6 минут).<br><br>
+          3. Скопируй ссылку вида <code>https://xxx.trycloudflare.com</code>, вставь её на экране «Сервер» и нажми «Проверить».
+        </p>
+        <div class="modal-actions">
+          <button class="primary-btn" id="guide-close">Понятно</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Local Guide Modal -->
+    <div class="modal-backdrop" id="local-guide-modal">
+      <div class="glass-sheet modal-box">
+        <h3>Как использовать ProGen локально</h3>
+        <p class="muted-text guide-steps">
+          1. Выбери нужный уровень на ползунке качества (от <strong>Минимум</strong> до <strong>Максимум</strong>) — список моделей и скрипт установки подстроятся автоматически.<br><br>
+          2. Выбери папку и нажми <strong>«Скачать нужные файлы»</strong> — загрузку можно ставить на паузу, после перезапуска ProGen она продолжится с того же места.<br><br>
+          3. Нажми <strong>«Скопировать скрипт»</strong> и выполни его в терминале — он установит ComfyUI с нужными нодами в выбранную папку и запустит его на <code>http://127.0.0.1:8188</code>.<br><br>
+          4. Переключи режим выше на <strong>«Локально»</strong> и нажми <strong>«Проверить»</strong> — готово, можно генерировать без серверов и ограничений.
+        </p>
+        <div class="modal-actions">
+          <button class="primary-btn" id="local-guide-close">Понятно</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Choose Model Download Folder Modal -->
+    <div class="modal-backdrop" id="local-dl-path-modal">
+      <div class="glass-sheet modal-box">
+        <h3>Куда скачать модели?</h3>
+        <p class="muted-text" id="local-dl-modal-hint">Укажи папку для моделей выбранного уровня. Если в этой папке уже лежат скачанные файлы, ProGen автоматически подтянет их без повторной загрузки.</p>
+        <div class="input-row">
+          <input type="text" class="text-input" id="local-dl-modal-input" placeholder="Путь к папке с моделями" />
+          <button class="ghost-btn" id="local-dl-modal-browse">Выбрать…</button>
+        </div>
+        <div class="modal-actions">
+          <button class="ghost-btn" id="local-dl-modal-cancel">Отмена</button>
+          <button class="primary-btn" id="local-dl-modal-confirm">Начать скачивание</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirm Delete Single Chat Modal -->
+    <div class="modal-backdrop" id="confirm-delete-chat-modal">
+      <div class="glass-sheet modal-box">
+        <h3>Удалить чат?</h3>
+        <p class="muted-text" id="confirm-delete-chat-text">Точно хотите удалить этот чат? Папка с сохранёнными генерациями этого чата также будет удалена с диска.</p>
+        <div class="modal-actions">
+          <button class="ghost-btn" id="confirm-delete-chat-cancel">Отмена</button>
+          <button class="danger-btn" id="confirm-delete-chat-ok">Удалить</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirm Clear History Modal -->
+    <div class="modal-backdrop" id="confirm-modal">
+      <div class="glass-sheet modal-box">
+        <h3>Очистить историю чатов?</h3>
+        <p class="muted-text">Локальная переписка будет удалена, но сохранённые картинки в папке results останутся.</p>
+        <div class="modal-actions">
+          <button class="ghost-btn" id="confirm-cancel">Отмена</button>
+          <button class="danger-btn" id="confirm-ok">Очистить</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Notification -->
+    <div class="toast" id="toast"></div>
+
+    <!-- Window Resize Handles (hidden when maximized) -->
+    <div class="win-resize-handle resize-n" data-edge="n" aria-hidden="true"></div>
+    <div class="win-resize-handle resize-s" data-edge="s" aria-hidden="true"></div>
+    <div class="win-resize-handle resize-e" data-edge="e" aria-hidden="true"></div>
+    <div class="win-resize-handle resize-w" data-edge="w" aria-hidden="true"></div>
+    <div class="win-resize-handle resize-nw" data-edge="nw" aria-hidden="true"></div>
+    <div class="win-resize-handle resize-ne" data-edge="ne" aria-hidden="true"></div>
+    <div class="win-resize-handle resize-sw" data-edge="sw" aria-hidden="true"></div>
+    <div class="win-resize-handle resize-se" data-edge="se" aria-hidden="true"></div>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

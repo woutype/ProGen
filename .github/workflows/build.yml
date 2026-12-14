@@ -1,0 +1,164 @@
+name: Build & Auto-Release ProGen (Windows & Linux)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Compute Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Determine version & tag
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VER="${TAG#v}"
+          else
+            VER="1.0.${GITHUB_RUN_NUMBER}"
+            TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Windows x64 (Portable + Installer)
+    needs: [version]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements-windows.txt
+
+      - name: Stamp APP_VERSION into vinu/version.py
+        shell: pwsh
+        run: |
+          $v = "${{ needs.version.outputs.version }}"
+          (Get-Content vinu/version.py) -replace 'APP_VERSION = "[^"]+"', "APP_VERSION = `"$v`"" | Set-Content vinu/version.py
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-windows.txt pyinstaller
+
+      - name: Build ProGen with PyInstaller
+        run: pyinstaller --noconfirm --clean packaging/progen.spec
+
+      - name: Package Portable ZIP (Windows)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $portableDir = "build/ProGen-Portable-Windows-x64"
+          if (Test-Path $portableDir) { Remove-Item -Recurse -Force $portableDir }
+          Copy-Item -Recurse -Force "dist/ProGen" $portableDir
+          New-Item -ItemType File -Force -Path "$portableDir/portable.flag" | Out-Null
+          Compress-Archive -Path "$portableDir/*" -DestinationPath "release/ProGen-Portable-Windows-x64.zip" -Force
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.version.outputs.version }}"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$ver" "packaging\windows_installer.iss"
+
+      - name: Upload Windows Portable & Installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProGen-Windows-x64
+          path: |
+            release/ProGen-Portable-Windows-x64.zip
+            release/ProGen-Setup-Windows-x64.exe
+
+  build-linux:
+    name: Linux x64 (Portable + .deb Installer)
+    needs: [version]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stamp APP_VERSION into vinu/version.py
+        run: |
+          sed -i 's/APP_VERSION = "[^"]*"/APP_VERSION = "${{ needs.version.outputs.version }}"/' vinu/version.py
+
+      - name: Install GTK3 / WebKit2GTK system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-gi-cairo python3-venv python3-pip \
+            gir1.2-gtk-3.0 gir1.2-webkit2-4.1 \
+            libgirepository1.0-dev libcairo2-dev pkg-config dpkg-dev
+
+      - name: Set up Python venv with system-site-packages (for PyGObject)
+        run: |
+          python3 -m venv --system-site-packages .build_venv
+          .build_venv/bin/pip install --upgrade pip
+          .build_venv/bin/pip install Pillow pyinstaller
+
+      - name: Build ProGen with PyInstaller
+        run: .build_venv/bin/pyinstaller --noconfirm --clean packaging/progen.spec
+
+      - name: Package Portable TAR.GZ (Linux)
+        run: |
+          mkdir -p release build/ProGen-Portable-Linux-x64
+          cp -a dist/ProGen/. build/ProGen-Portable-Linux-x64/
+          touch build/ProGen-Portable-Linux-x64/portable.flag
+          tar -C build -czf release/ProGen-Portable-Linux-x64.tar.gz ProGen-Portable-Linux-x64
+
+      - name: Build Linux .deb Installer
+        run: |
+          chmod +x packaging/build_linux_deb.sh
+          ./packaging/build_linux_deb.sh "${{ needs.version.outputs.version }}"
+
+      - name: Upload Linux Portable & Installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProGen-Linux-x64
+          path: |
+            release/ProGen-Portable-Linux-x64.tar.gz
+            release/ProGen-Installer-Linux-x64.deb
+
+  release:
+    name: Auto-Publish GitHub Release
+    needs: [version, build-windows, build-linux]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: ProGen ${{ needs.version.outputs.tag }}
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            artifacts/ProGen-Portable-Windows-x64.zip
+            artifacts/ProGen-Setup-Windows-x64.exe
+            artifacts/ProGen-Portable-Linux-x64.tar.gz
+            artifacts/ProGen-Installer-Linux-x64.deb
